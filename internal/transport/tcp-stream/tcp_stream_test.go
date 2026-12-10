@@ -1374,3 +1374,256 @@ func TestServerIdleTimeoutRejectsNegativeConfiguration(t *testing.T) {
 		t.Fatalf("Validate() with disabled idle timeout = %v, want nil", err)
 	}
 }
+
+func TestServerIntegratedSaturationKeepsOtherOwnersQueuedUntilCapacityIsReleased(t *testing.T) {
+	executor := newCancellationResistantExecutor()
+	controller, err := admission.New(domain.Limits{
+		MaxConcurrent: 1, MaxCapacity: 1, MaxQueueSize: 3,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	coordinator, err := continuous.NewWithOwnerLimits(controller, executor, continuous.OwnerLimits{
+		MaxActive: 1, MaxPending: 2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := coordinator.Start(); err != nil {
+		t.Fatal(err)
+	}
+	server, err := New(Config{
+		MaxConnections: 2, MaxInFlight: 1, MaxMessageBytes: 4096,
+		OutgoingQueue: 4, ReadTimeout: 0, IdleTimeout: 80 * time.Millisecond,
+		WriteTimeout: time.Second,
+	}, coordinator)
+	if err != nil {
+		t.Fatal(err)
+	}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	serverContext, stopServer := context.WithCancel(context.Background())
+	serverFinished := make(chan error, 1)
+	go func() { serverFinished <- server.Serve(serverContext, listener) }()
+	defer func() {
+		stopServer()
+		_ = listener.Close()
+		select {
+		case serveError := <-serverFinished:
+			if serveError != nil {
+				t.Errorf("Serve() = %v, want nil", serveError)
+			}
+		case <-time.After(2 * time.Second):
+			t.Error("Serve() did not return after shutdown")
+		}
+		closeContext, cancelClose := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancelClose()
+		if closeError := coordinator.Close(closeContext); closeError != nil {
+			t.Errorf("Coordinator.Close() = %v, want nil", closeError)
+		}
+	}()
+
+	firstConnection, firstReader := connectTestClient(t, listener.Addr().String())
+	sendOperation(t, firstConnection, "first-request", "first-operation")
+	assertAdmission(t, readMessage(t, firstConnection, firstReader), "first-request", "first-operation", stream.DecisionStarted)
+	assertExecutorEvent(t, executor.started, "first-operation")
+
+	secondConnection, secondReader := connectTestClient(t, listener.Addr().String())
+	sendOperation(t, secondConnection, "second-request", "second-operation")
+	assertAdmission(t, readMessage(t, secondConnection, secondReader), "second-request", "second-operation", stream.DecisionQueued)
+
+	excessConnection, excessReader := connectTestClient(t, listener.Addr().String())
+	if err := excessConnection.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := excessReader.ReadByte(); !errors.Is(err, io.EOF) {
+		t.Fatalf("excess connection read error = %v, want EOF", err)
+	}
+	_ = excessConnection.Close()
+
+	sendOperation(t, secondConnection, "third-request", "third-operation")
+	if err := secondConnection.SetReadDeadline(time.Now().Add(150 * time.Millisecond)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := secondReader.ReadByte(); err == nil {
+		t.Fatal("server responded to third request before second result")
+	} else if networkError, ok := err.(net.Error); !ok || !networkError.Timeout() {
+		t.Fatalf("waiting behind MaxInFlight returned %v, want timeout", err)
+	}
+	assertControllerSnapshotEventually(t, controller, 1, 1, 1)
+
+	if err := firstConnection.Close(); err != nil {
+		t.Fatal(err)
+	}
+	assertExecutorEvent(t, executor.cancelled, "first-operation")
+	assertControllerSnapshotEventually(t, controller, 1, 1, 1)
+
+	executor.release("first-operation")
+	assertExecutorEvent(t, executor.started, "second-operation")
+	assertControllerSnapshotEventually(t, controller, 1, 0, 1)
+
+	executor.release("second-operation")
+	secondResult := readMessage(t, secondConnection, secondReader)
+	if secondResult.Type != stream.TypeResult || secondResult.RequestID != "second-request" || secondResult.State != string(domain.StateCompleted) {
+		t.Fatalf("second terminal result = %+v, want completed second-request", secondResult)
+	}
+	assertAdmission(t, readMessage(t, secondConnection, secondReader), "third-request", "third-operation", stream.DecisionStarted)
+	assertExecutorEvent(t, executor.started, "third-operation")
+	executor.release("third-operation")
+	thirdResult := readMessage(t, secondConnection, secondReader)
+	if thirdResult.Type != stream.TypeResult || thirdResult.RequestID != "third-request" || thirdResult.State != string(domain.StateCompleted) {
+		t.Fatalf("third terminal result = %+v, want completed third-request", thirdResult)
+	}
+	assertControllerSnapshotEventually(t, controller, 0, 0, 0)
+}
+
+func TestServerIntegratedSlowReaderDoesNotBlockHealthyConnection(t *testing.T) {
+	executor := newCancellationResistantExecutor()
+	controller, err := admission.New(domain.Limits{
+		MaxConcurrent: 2, MaxCapacity: 2, MaxQueueSize: 2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	coordinator, err := continuous.New(controller, executor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := coordinator.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		closeContext, cancelClose := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancelClose()
+		if closeError := coordinator.Close(closeContext); closeError != nil {
+			t.Errorf("Coordinator.Close() = %v, want nil", closeError)
+		}
+	}()
+
+	server, err := New(Config{
+		MaxConnections: 2, MaxInFlight: 1, MaxMessageBytes: 4096,
+		OutgoingQueue: 1, IdleTimeout: 100 * time.Millisecond,
+		WriteTimeout: 80 * time.Millisecond,
+	}, coordinator)
+	if err != nil {
+		t.Fatal(err)
+	}
+	slowServer, slowClient := net.Pipe()
+	defer slowClient.Close()
+	slowFinished := make(chan struct{})
+	go func() {
+		defer close(slowFinished)
+		server.handle(context.Background(), slowServer)
+	}()
+	if err := sendInflightLimitTestOperation(slowClient, "slow-request", "slow-operation"); err != nil {
+		t.Fatal(err)
+	}
+	assertExecutorEvent(t, executor.started, "slow-operation")
+
+	healthyServer, healthyClient := net.Pipe()
+	defer healthyClient.Close()
+	healthyFinished := make(chan struct{})
+	go func() {
+		defer close(healthyFinished)
+		server.handle(context.Background(), healthyServer)
+	}()
+	healthyReader := bufio.NewReader(healthyClient)
+	if err := sendInflightLimitTestOperation(healthyClient, "healthy-request", "healthy-operation"); err != nil {
+		t.Fatal(err)
+	}
+	assertAdmission(t, readMessage(t, healthyClient, healthyReader), "healthy-request", "healthy-operation", stream.DecisionStarted)
+	assertExecutorEvent(t, executor.started, "healthy-operation")
+
+	select {
+	case <-slowFinished:
+	case <-time.After(2 * time.Second):
+		_ = slowClient.Close()
+		t.Fatal("slow reader handler did not close after WriteTimeout")
+	}
+	assertExecutorEvent(t, executor.cancelled, "slow-operation")
+	assertControllerSnapshotEventually(t, controller, 2, 0, 2)
+
+	executor.release("healthy-operation")
+	healthyResult := readMessage(t, healthyClient, healthyReader)
+	if healthyResult.Type != stream.TypeResult || healthyResult.RequestID != "healthy-request" || healthyResult.State != string(domain.StateCompleted) {
+		t.Fatalf("healthy result = %+v, want completed healthy-request", healthyResult)
+	}
+	assertControllerSnapshotEventually(t, controller, 1, 0, 1)
+
+	executor.release("slow-operation")
+	assertControllerSnapshotEventually(t, controller, 0, 0, 0)
+	_ = healthyClient.Close()
+	select {
+	case <-healthyFinished:
+	case <-time.After(2 * time.Second):
+		t.Fatal("healthy connection handler did not exit")
+	}
+}
+
+func TestServerDisconnectAtInFlightLimitCancelsOwnerBeforeExecutionFinishes(t *testing.T) {
+	executor := newCancellationResistantExecutor()
+	controller, err := admission.New(domain.Limits{
+		MaxConcurrent: 1, MaxCapacity: 1, MaxQueueSize: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	coordinator, err := continuous.New(controller, executor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := coordinator.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		closeContext, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if closeError := coordinator.Close(closeContext); closeError != nil {
+			t.Errorf("Close() = %v, want nil", closeError)
+		}
+	}()
+
+	server, err := New(Config{
+		MaxConnections: 1, MaxInFlight: 1, MaxMessageBytes: 4096,
+		OutgoingQueue: 2, IdleTimeout: 0, WriteTimeout: time.Second,
+	}, coordinator)
+	if err != nil {
+		t.Fatal(err)
+	}
+	serverSide, clientSide := net.Pipe()
+	handlerFinished := make(chan struct{})
+	go func() {
+		defer close(handlerFinished)
+		server.handle(context.Background(), serverSide)
+	}()
+
+	if sendError := sendInflightLimitTestOperation(clientSide, "inflight-request", "inflight-operation"); sendError != nil {
+		t.Fatal(sendError)
+	}
+	reader := bufio.NewReader(clientSide)
+	admissionMessage := readInflightLimitTestResponse(t, clientSide, reader)
+	if admissionMessage.Type != stream.TypeAdmission || admissionMessage.Decision != stream.DecisionStarted {
+		t.Fatalf("admission = %+v, want started", admissionMessage)
+	}
+	assertExecutorEvent(t, executor.started, "inflight-operation")
+	_ = clientSide.Close()
+
+	cancelledBeforeRelease := false
+	select {
+	case operationID := <-executor.cancelled:
+		cancelledBeforeRelease = operationID == "inflight-operation"
+	case <-time.After(150 * time.Millisecond):
+	}
+
+	executor.release("inflight-operation")
+	select {
+	case <-handlerFinished:
+	case <-time.After(2 * time.Second):
+		t.Fatal("TCP handler did not finish after releasing operation")
+	}
+	if !cancelledBeforeRelease {
+		t.Error("disconnect was not detected while MaxInFlight was full; cancellation arrived too late")
+	}
+}

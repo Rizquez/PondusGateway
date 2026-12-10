@@ -63,6 +63,12 @@ type peer struct {
 	slots      chan struct{}
 }
 
+type probeResult struct {
+	value byte
+	read  bool
+	err   error
+}
+
 func (config Config) Validate() error {
 	if config.MaxConnections <= 0 || config.MaxMessageBytes <= 0 || config.OutgoingQueue <= 0 ||
 		config.MaxInFlight < 0 || config.ReadTimeout < 0 || config.IdleTimeout < 0 || config.WriteTimeout <= 0 {
@@ -246,11 +252,56 @@ func (peer *peer) writeResponses() {
 	}
 }
 
-func (peer *peer) acquireReadSlot() bool {
+func (peer *peer) acquireReadSlot(reader *bufio.Reader) (byte, bool, bool) {
 	if peer.slots == nil {
-		return true
+		return 0, false, true
 	}
 
+	if len(peer.slots) < cap(peer.slots) {
+		return 0, false, peer.waitForReadSlot()
+	}
+
+	probe := make(chan probeResult, 1)
+	go func() {
+		if reader.Buffered() > 0 {
+			value, err := reader.ReadByte()
+			probe <- probeResult{value: value, read: err == nil, err: err}
+			return
+		}
+
+		var one [1]byte
+		count, err := peer.connection.Read(one[:])
+		probe <- probeResult{value: one[0], read: count == 1, err: err}
+	}()
+
+	var outcome probeResult
+	select {
+	case <-peer.ctx.Done():
+		_ = peer.connection.Close()
+		<-probe
+		return 0, false, false
+	case outcome = <-probe:
+		if outcome.err != nil {
+			return 0, false, false
+		}
+		if !peer.waitForReadSlot() {
+			return 0, false, false
+		}
+	case peer.slots <- struct{}{}:
+		_ = peer.connection.SetReadDeadline(time.Now())
+		outcome = <-probe
+		if outcome.err != nil {
+			if networkError, ok := outcome.err.(net.Error); !ok || !networkError.Timeout() {
+				peer.releaseReadSlot()
+				return 0, false, false
+			}
+		}
+	}
+
+	return outcome.value, outcome.read, true
+}
+
+func (peer *peer) waitForReadSlot() bool {
 	select {
 	case <-peer.ctx.Done():
 		return false
@@ -283,9 +334,11 @@ func (peer *peer) setReadDeadlineLocked() error {
 func (peer *peer) readRequests() {
 	reader := bufio.NewReader(peer.connection)
 	for {
-		if !peer.acquireReadSlot() {
+		prefix, hasPrefix, acquired := peer.acquireReadSlot(reader)
+		if !acquired {
 			return
 		}
+
 		peer.mutex.Lock()
 		deadlineError := peer.setReadDeadlineLocked()
 		peer.mutex.Unlock()
@@ -294,7 +347,17 @@ func (peer *peer) readRequests() {
 			return
 		}
 
-		line, err := readLine(reader, peer.server.config.MaxMessageBytes)
+		var line []byte
+		var err error
+		if hasPrefix {
+			var rest []byte
+			rest, err = readLine(reader, peer.server.config.MaxMessageBytes-1)
+			if err == nil {
+				line = append([]byte{prefix}, rest...)
+			}
+		} else {
+			line, err = readLine(reader, peer.server.config.MaxMessageBytes)
+		}
 		if err != nil {
 			peer.releaseReadSlot()
 			return
