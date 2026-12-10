@@ -863,3 +863,70 @@ func TestServerShutdownClosesConnectionsButKeepsActiveReservations(t *testing.T)
 	}
 	assertControllerSnapshotEventually(t, controller, 0, 0, 0)
 }
+
+type lifecycleTrackingEngine struct {
+	mutex            sync.Mutex
+	transientOwners  []string
+	persistentOwners []string
+}
+
+func (engine *lifecycleTrackingEngine) Submit(ownerID string, operation domain.Operation) (admission.Decision, <-chan continuous.Result, error) {
+	return admission.Rejected, nil, nil
+}
+
+func (engine *lifecycleTrackingEngine) CancelOwner(ownerID string) error {
+	engine.mutex.Lock()
+	defer engine.mutex.Unlock()
+	engine.persistentOwners = append(engine.persistentOwners, ownerID)
+	return nil
+}
+
+func (engine *lifecycleTrackingEngine) CancelTransientOwner(ownerID string) error {
+	engine.mutex.Lock()
+	defer engine.mutex.Unlock()
+	engine.transientOwners = append(engine.transientOwners, ownerID)
+	return nil
+}
+
+func TestServerUsesTransientCancellationForDisconnectedConnection(t *testing.T) {
+	engine := &lifecycleTrackingEngine{}
+	config := Config{MaxConnections: 2, MaxMessageBytes: 1024, OutgoingQueue: 2, WriteTimeout: time.Second}
+
+	firstServer, firstError := New(config, engine)
+	if firstError != nil {
+		t.Fatal(firstError)
+	}
+	secondServer, secondError := New(config, engine)
+	if secondError != nil {
+		t.Fatal(secondError)
+	}
+
+	for _, currentServer := range []*Server{firstServer, secondServer} {
+		serverSide, clientSide := net.Pipe()
+		finished := make(chan struct{})
+		go func() {
+			currentServer.handle(context.Background(), serverSide)
+			close(finished)
+		}()
+		if closeError := clientSide.Close(); closeError != nil {
+			t.Fatal(closeError)
+		}
+		select {
+		case <-finished:
+		case <-time.After(time.Second):
+			t.Fatal("connection handler did not finish after disconnection")
+		}
+	}
+
+	engine.mutex.Lock()
+	defer engine.mutex.Unlock()
+	if actualCount := len(engine.transientOwners); actualCount != 2 {
+		t.Fatalf("transient cancellations = %d, want 2", actualCount)
+	}
+	if actualCount := len(engine.persistentOwners); actualCount != 0 {
+		t.Fatalf("persistent cancellations = %d, want 0", actualCount)
+	}
+	if engine.transientOwners[0] == engine.transientOwners[1] {
+		t.Fatalf("two TCP servers assigned the same owner ID: %q", engine.transientOwners[0])
+	}
+}

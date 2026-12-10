@@ -56,8 +56,9 @@ type submission struct {
 }
 
 type ownerCancellation struct {
-	ownerID string
-	reply   chan error
+	ownerID   string
+	transient bool
+	reply     chan error
 }
 
 type submissionResponse struct {
@@ -165,6 +166,14 @@ func (coordinator *Coordinator) Submit(ownerID string, operation domain.Operatio
 }
 
 func (coordinator *Coordinator) CancelOwner(ownerID string) error {
+	return coordinator.cancelOwner(ownerID, false)
+}
+
+func (coordinator *Coordinator) CancelTransientOwner(ownerID string) error {
+	return coordinator.cancelOwner(ownerID, true)
+}
+
+func (coordinator *Coordinator) cancelOwner(ownerID string, transient bool) error {
 	if ownerID == "" {
 		return ErrOwnerID
 	}
@@ -182,7 +191,11 @@ func (coordinator *Coordinator) CancelOwner(ownerID string) error {
 		return ErrClosed
 	case <-coordinator.done:
 		return ErrClosed
-	case coordinator.cancellations <- ownerCancellation{ownerID: ownerID, reply: reply}:
+	case coordinator.cancellations <- ownerCancellation{
+		ownerID:   ownerID,
+		transient: transient,
+		reply:     reply,
+	}:
 	}
 
 	return <-reply
@@ -313,7 +326,9 @@ func (state *internalState) cancelOwner(request ownerCancellation) {
 		return
 	}
 
-	state.closedOwners[request.ownerID] = struct{}{}
+	if !request.transient {
+		state.closedOwners[request.ownerID] = struct{}{}
+	}
 
 	var cancelErr error
 	for _, current := range state.entries {

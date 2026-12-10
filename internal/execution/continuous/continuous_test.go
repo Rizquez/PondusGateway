@@ -1691,3 +1691,134 @@ func TestCoordinatorCloseWithOwnerQuotasRetainsResourcesUntilExecutorReturns(t *
 	}
 	assertCoordinatorSnapshot(t, controller, 0, 0, 0)
 }
+
+func TestCoordinatorTransientOwnerCancellationDoesNotRetainTombstones(t *testing.T) {
+	controller, controllerError := admission.New(domain.Limits{
+		MaxConcurrent: 1,
+		MaxCapacity:   1,
+		MaxQueueSize:  1,
+	})
+	if controllerError != nil {
+		t.Fatal(controllerError)
+	}
+
+	session, acquireError := controller.Acquire()
+	if acquireError != nil {
+		t.Fatal(acquireError)
+	}
+	defer func() {
+		if releaseError := session.Release(); releaseError != nil {
+			t.Errorf("Session.Release() = %v, want nil", releaseError)
+		}
+	}()
+
+	state := &internalState{
+		owner:        session,
+		entries:      make(map[string]*operationEntry),
+		closedOwners: make(map[string]struct{}),
+		coordinator:  &Coordinator{stop: make(chan struct{})},
+	}
+
+	for ownerIndex := 0; ownerIndex < 1000; ownerIndex++ {
+		response := make(chan error, 1)
+		state.cancelOwner(ownerCancellation{
+			ownerID:   fmt.Sprintf("tcp-ephemeral-%d", ownerIndex),
+			transient: true,
+			reply:     response,
+		})
+		if cancelError := <-response; cancelError != nil {
+			t.Fatalf("CancelTransientOwner(%d) = %v, want nil", ownerIndex, cancelError)
+		}
+	}
+
+	if actualCount := len(state.closedOwners); actualCount != 0 {
+		t.Fatalf("retained transient owners = %d, want 0", actualCount)
+	}
+
+	response := make(chan error, 1)
+	state.cancelOwner(ownerCancellation{ownerID: "persistent-owner", reply: response})
+	if cancelError := <-response; cancelError != nil {
+		t.Fatalf("CancelOwner(persistent-owner) = %v, want nil", cancelError)
+	}
+	if actualCount := len(state.closedOwners); actualCount != 1 {
+		t.Fatalf("retained permanent owners = %d, want 1", actualCount)
+	}
+}
+
+func TestCoordinatorTransientOwnerLifecycleValidation(t *testing.T) {
+	controller, controllerError := admission.New(domain.Limits{
+		MaxConcurrent: 1,
+		MaxCapacity:   1,
+		MaxQueueSize:  1,
+	})
+	if controllerError != nil {
+		t.Fatal(controllerError)
+	}
+	coordinator, createError := New(controller, newBlockingExecutor(1, false))
+	if createError != nil {
+		t.Fatal(createError)
+	}
+	if cancelError := coordinator.CancelTransientOwner("owner-not-started"); !errors.Is(cancelError, ErrNotStarted) {
+		t.Fatalf("CancelTransientOwner(before Start) = %v, want %v", cancelError, ErrNotStarted)
+	}
+	if startError := coordinator.Start(); startError != nil {
+		t.Fatal(startError)
+	}
+	if cancelError := coordinator.CancelTransientOwner(""); !errors.Is(cancelError, ErrOwnerID) {
+		t.Fatalf("CancelTransientOwner(empty) = %v, want %v", cancelError, ErrOwnerID)
+	}
+	if cancelError := coordinator.CancelTransientOwner("tcp-temporary"); cancelError != nil {
+		t.Fatalf("CancelTransientOwner(tcp-temporary) = %v, want nil", cancelError)
+	}
+	if closeError := coordinator.Close(context.Background()); closeError != nil {
+		t.Fatalf("Close() = %v, want nil", closeError)
+	}
+	if cancelError := coordinator.CancelTransientOwner("tcp-after-close"); !errors.Is(cancelError, ErrClosed) {
+		t.Fatalf("CancelTransientOwner(after Close) = %v, want %v", cancelError, ErrClosed)
+	}
+}
+
+func TestCoordinatorTransientOwnerCancellationKeepsReservationUntilExecutorReturns(t *testing.T) {
+	executor := newBlockingExecutor(2, true)
+	coordinator, controller := newTestCoordinator(t, domain.Limits{
+		MaxConcurrent: 1,
+		MaxCapacity:   1,
+		MaxQueueSize:  1,
+	}, executor)
+
+	cancelledDecision, cancelledResults, submitError := coordinator.Submit(
+		"tcp-disconnected-owner",
+		testOperation("transient-active-operation", 1),
+	)
+	if submitError != nil || cancelledDecision != admission.Started {
+		t.Fatalf("Submit(transient owner) = (%s, %v), want (started, nil)", cancelledDecision, submitError)
+	}
+	assertOperationStarted(t, executor.started, "transient-active-operation")
+
+	if cancelError := coordinator.CancelTransientOwner("tcp-disconnected-owner"); cancelError != nil {
+		t.Fatalf("CancelTransientOwner() = %v, want nil", cancelError)
+	}
+	assertCoordinatorSnapshot(t, controller, 1, 0, 1)
+
+	otherDecision, otherResults, otherError := coordinator.Submit(
+		"tcp-independent-owner",
+		testOperation("independent-pending-operation", 1),
+	)
+	if otherError != nil || otherDecision != admission.Queued {
+		t.Fatalf("Submit(other owner) = (%s, %v), want (queued, nil)", otherDecision, otherError)
+	}
+	assertCoordinatorSnapshot(t, controller, 1, 1, 1)
+
+	close(executor.release)
+	cancelledResult := awaitOperationResult(t, cancelledResults)
+	if cancelledResult.State != domain.StateCancelled {
+		t.Fatalf("transient result state = %s, want %s", cancelledResult.State, domain.StateCancelled)
+	}
+	assertOperationStarted(t, executor.started, "independent-pending-operation")
+
+	otherResult := awaitOperationResult(t, otherResults)
+	if otherResult.State != domain.StateCompleted {
+		t.Fatalf("independent result state = %s, want %s", otherResult.State, domain.StateCompleted)
+	}
+	assertCoordinatorSnapshot(t, controller, 0, 0, 0)
+}

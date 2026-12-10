@@ -21,6 +21,8 @@ var (
 	ErrNilEngine     = errors.New("stream engine is required")
 	ErrServing       = errors.New("TCP stream server is already serving")
 	ErrListener      = errors.New("listener is required")
+
+	nextTCPOwnerID atomic.Uint64
 )
 
 type Engine interface {
@@ -40,7 +42,6 @@ type Server struct {
 	config  Config
 	engine  Engine
 	serving atomic.Bool
-	nextID  atomic.Uint64
 }
 
 type outbound struct {
@@ -152,7 +153,7 @@ func (server *Server) Serve(ctx context.Context, listener net.Listener) error {
 
 func (server *Server) handle(ctx context.Context, connection net.Conn) {
 	connectionCtx, cancel := context.WithCancel(ctx)
-	connectionOwner := "tcp-" + strconv.FormatUint(server.nextID.Add(1), 10)
+	connectionOwner := "tcp-" + strconv.FormatUint(nextTCPOwnerID.Add(1), 10)
 	observer := &peer{
 		server:     server,
 		connection: connection,
@@ -171,7 +172,11 @@ func (server *Server) handle(ctx context.Context, connection net.Conn) {
 	observer.readRequests()
 	cancel()
 	_ = connection.Close()
-	_ = server.engine.CancelOwner(connectionOwner)
+	if transientEngine, ok := server.engine.(interface{ CancelTransientOwner(string) error }); ok {
+		_ = transientEngine.CancelTransientOwner(connectionOwner)
+	} else {
+		_ = server.engine.CancelOwner(connectionOwner)
+	}
 	writer.Wait()
 }
 
