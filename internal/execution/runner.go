@@ -17,12 +17,6 @@ var (
 	ErrNegativeTimeout            = errors.New("negative timeout")
 )
 
-// Result contains the admission decision and, if the operation was admitted, its execution.
-//
-// A rejected operation retains Decision=Rejected, an empty State, and the error returned by
-// the admission (which may be nil); it does not start a lifecycle.
-//
-// For admitted operations, State and Err describe their individual outcomes.
 type Result struct {
 	OperationID string
 	Decision    admission.Decision
@@ -30,11 +24,6 @@ type Result struct {
 	Err         error
 }
 
-// Runner coordinates the admission and concurrent execution
-// of operations, managing their lifecycles, cancellations and
-// reserved resources.
-//
-// It supports only one simultaneous batch execution.
 type Runner struct {
 	mutex      sync.Mutex
 	running    bool
@@ -43,15 +32,11 @@ type Runner struct {
 	timeout    time.Duration
 }
 
-// completion captures the result of
-// an operation executed asynchronously.
 type completion struct {
 	id  string
 	err error
 }
 
-// newCurrentSession initializes the state and resources
-// needed to coordinate a Runner execution.
 type currentSession struct {
 	runner     *Runner
 	controller *admission.Session
@@ -73,9 +58,6 @@ type currentSession struct {
 	doneCh      <-chan struct{}
 }
 
-// New creates a Runner with the specified admission controller and executor.
-//
-// Both components must be non-nil.
 func New(controller *admission.Controller, executor Executor) (*Runner, error) {
 	if controller == nil || executor == nil {
 		return nil, ErrControllerExecutorRequired
@@ -83,12 +65,6 @@ func New(controller *admission.Controller, executor Executor) (*Runner, error) {
 	return &Runner{controller: controller, executor: executor}, nil
 }
 
-// SetTimeout sets the timeout per operation, only when Runner is idle.
-//
-// A value of zero disables the timeout. When the timeout expires, the
-//
-// Execute context is canceled, but Runner continues to wait for the
-// executor to return.
 func (runner *Runner) SetTimeout(duration time.Duration) error {
 	if duration < 0 {
 		return ErrNegativeTimeout
@@ -105,18 +81,6 @@ func (runner *Runner) SetTimeout(duration time.Duration) error {
 	return nil
 }
 
-// Run coordinates a batch and returns its results in the order they were received.
-//
-// It maintains exclusive ownership of the Controller until the active executors finish
-// and their reservations are released, even if the context is canceled.
-//
-// Therefore, Run may become blocked if an executor ignores the cancellation.
-//
-// Individual executor failures are reflected in Result.Err and do not by themselves cause
-// a Run error. Its return error indicates failures in coordination or cleanup; it may coexist
-// with valid partial results.
-//
-// Canceling the batch does not necessarily imply a Run return error.
 func (runner *Runner) Run(ctx context.Context, operations []domain.Operation) (results []Result, runErr error) {
 	runner.mutex.Lock()
 	if runner.running {
@@ -164,11 +128,6 @@ func (runner *Runner) Run(ctx context.Context, operations []domain.Operation) (r
 	return results, session.wait()
 }
 
-// currentSession maintains the state of a Runner execution.
-//
-// Only the Run goroutine modifies its maps and results.
-//
-// The execution goroutines signal their completion via finished.
 func newCurrentSession(
 	runner *Runner,
 	controller *admission.Session,
@@ -187,10 +146,6 @@ func newCurrentSession(
 	}
 }
 
-// admit processes the batch intake and records the initial results.
-//
-// It identifies the operations that can begin immediately and keeps
-// track of all accepted operations.
 func (session *currentSession) admit(operations []domain.Operation) {
 	for index, operation := range operations {
 		decision, err := session.controller.Submit(operation)
@@ -212,9 +167,6 @@ func (session *currentSession) admit(operations []domain.Operation) {
 	}
 }
 
-// transition updates the lifecycle and the result of an operation.
-//
-// It requires that its identifier be registered in the session.
 func (session *currentSession) transition(id string, state domain.State, reason error) error {
 	lifecycle := session.lifecycles[id]
 	if err := lifecycle.TransitionTo(state); err != nil {
@@ -228,8 +180,6 @@ func (session *currentSession) transition(id string, state domain.State, reason 
 	return nil
 }
 
-// cancelPending cancels pending operations and updates their results
-// with the reason for cancellation, without affecting active executions.
 func (session *currentSession) cancelPending(reason error) error {
 	pending, err := session.controller.CancelPending()
 	if err != nil {
@@ -246,8 +196,6 @@ func (session *currentSession) cancelPending(reason error) error {
 	return nil
 }
 
-// cancelBeforeStart cancels the supported operations before starting
-// execution and releases their reservations without promoting new operations.
 func (session *currentSession) cancelBeforeStart(reason error) error {
 	if err := session.cancelPending(reason); err != nil {
 		return err
@@ -268,8 +216,6 @@ func (session *currentSession) cancelBeforeStart(reason error) error {
 	return nil
 }
 
-// launch starts an operation asynchronously and logs its execution
-// so that its completion can be monitored later.
 func (session *currentSession) launch(operation domain.Operation) error {
 	if err := session.transition(
 		operation.ID,
@@ -291,8 +237,6 @@ func (session *currentSession) launch(operation domain.Operation) error {
 	return nil
 }
 
-// execute applies the configured individual timeout and converts
-// the panics retrieved from the executor into errors.
 func (session *currentSession) execute(operation domain.Operation) (err error) {
 	workCtx := session.runCtx
 	cancel := func() {}
@@ -312,8 +256,6 @@ func (session *currentSession) execute(operation domain.Operation) (err error) {
 	return session.runner.executor.Execute(workCtx, operation)
 }
 
-// observeCancellation processes the cancellation of the context only once,
-// removing pending operations without directly interrupting active executions.
 func (session *currentSession) observeCancellation() error {
 	if session.cancelled || session.ctx.Err() == nil {
 		return nil
@@ -325,9 +267,6 @@ func (session *currentSession) observeCancellation() error {
 	return session.cancelPending(session.ctx.Err())
 }
 
-// wait monitors completions and cancellations until
-// all accepted operations are resolved or a coordination
-// error is encountered.
 func (session *currentSession) wait() error {
 	for session.outstanding > 0 {
 		if err := session.observeCancellation(); err != nil {
@@ -353,10 +292,6 @@ func (session *currentSession) wait() error {
 	return nil
 }
 
-// complete processes the completion of an operation and frees up its capacity.
-//
-// If the session is still active, it initiates the promoted operations; if it
-// is canceled, it prevents new promotions.
 func (session *currentSession) complete(done completion) error {
 	delete(session.inflight, done.id)
 	if err := session.transition(done.id, completionState(done.err), done.err); err != nil {
@@ -408,12 +343,6 @@ func (session *currentSession) complete(done completion) error {
 	return nil
 }
 
-// cleanup aborts execution, waits for active goroutines and releases
-// resources after an internal error.
-//
-// Combines additional errors using errors.Join.
-//
-// It depends on the executors finishing in order to complete.
 func (session *currentSession) cleanup(runErr error, cancelRun context.CancelFunc) error {
 	cancelRun()
 	pending, err := session.controller.CancelPending()
@@ -470,11 +399,6 @@ func (session *currentSession) cleanup(runErr error, cancelRun context.CancelFun
 	return runErr
 }
 
-// completionState classifies the Execute error: Canceled implies Cancelled,
-// any other error (including DeadlineExceeded) implies Failed and nil implies
-// Completed.
-//
-// The context alone does not determine the final state.
 func completionState(err error) domain.State {
 	if errors.Is(err, context.Canceled) {
 		return domain.StateCancelled

@@ -21,47 +21,36 @@ var (
 	ErrNilEngine     = errors.New("stream engine is required")
 	ErrServing       = errors.New("TCP stream server is already serving")
 	ErrListener      = errors.New("listener is required")
+
+	nextTCPOwnerID atomic.Uint64
 )
 
-// Engine defines the contract for accepting and canceling
-// operations associated with a connection, the results of
-// which are received asynchronously.
 type Engine interface {
 	Submit(ownerID string, operation domain.Operation) (admission.Decision, <-chan continuous.Result, error)
 	CancelOwner(ownerID string) error
 }
 
-// Config defines the limits for connections, messages
-// and pending responses, as well as the read and write
-// timeouts.
 type Config struct {
 	MaxConnections  int
+	MaxInFlight     int
 	MaxMessageBytes int
 	OutgoingQueue   int
 	ReadTimeout     time.Duration
+	IdleTimeout     time.Duration
 	WriteTimeout    time.Duration
 }
 
-// The server manages persistent TCP connections and delegates
-// the execution of operations to the configured engine.
-//
-// The server can only be started once.
 type Server struct {
 	config  Config
 	engine  Engine
 	serving atomic.Bool
-	nextID  atomic.Uint64
 }
 
-// outbound represents a message waiting to be sent and, optionally,
-// the request that should be marked as complete after it is sent.
 type outbound struct {
 	message           stream.Message
 	finishedRequestID string
 }
 
-// peer maintains the context and state of a TCP connection,
-// including active requests and their response queue.
 type peer struct {
 	server     *Server
 	connection net.Conn
@@ -71,23 +60,23 @@ type peer struct {
 	messages   chan outbound
 	mutex      sync.Mutex
 	inflight   map[string]struct{}
+	slots      chan struct{}
 }
 
-// Validate checks the server limits and timeouts.
-//
-// Allows you to disable the read timeout by setting
-// the value to zero.
+type probeResult struct {
+	value byte
+	read  bool
+	err   error
+}
+
 func (config Config) Validate() error {
 	if config.MaxConnections <= 0 || config.MaxMessageBytes <= 0 || config.OutgoingQueue <= 0 ||
-		config.ReadTimeout < 0 || config.WriteTimeout <= 0 {
+		config.MaxInFlight < 0 || config.ReadTimeout < 0 || config.IdleTimeout < 0 || config.WriteTimeout <= 0 {
 		return ErrInvalidConfig
 	}
 	return nil
 }
 
-// New creates a TCP server with the validated configuration.
-//
-// Requires a non-null Engine.
 func New(config Config, engine Engine) (*Server, error) {
 	if err := config.Validate(); err != nil {
 		return nil, err
@@ -100,12 +89,6 @@ func New(config Config, engine Engine) (*Server, error) {
 	return &Server{config: config, engine: engine}, nil
 }
 
-// Serve accepts TCP connections until the context is canceled
-// or the listener is closed, while adhering to the connection
-// limit.
-//
-// It rejects any excess connections and waits for the handlers
-// to finish before returning.
 func (server *Server) Serve(ctx context.Context, listener net.Listener) error {
 	if !server.serving.CompareAndSwap(false, true) {
 		return ErrServing
@@ -177,14 +160,9 @@ func (server *Server) Serve(ctx context.Context, listener net.Listener) error {
 	return acceptError
 }
 
-// handle manages the lifecycle of a connection and its responses.
-//
-// Assigns exclusive ownership of the connection and requests that
-// its operations be canceled upon disconnection, before waiting for
-// the writer.
 func (server *Server) handle(ctx context.Context, connection net.Conn) {
 	connectionCtx, cancel := context.WithCancel(ctx)
-	connectionOwner := "tcp-" + strconv.FormatUint(server.nextID.Add(1), 10)
+	connectionOwner := "tcp-" + strconv.FormatUint(nextTCPOwnerID.Add(1), 10)
 	observer := &peer{
 		server:     server,
 		connection: connection,
@@ -193,6 +171,9 @@ func (server *Server) handle(ctx context.Context, connection net.Conn) {
 		cancel:     cancel,
 		messages:   make(chan outbound, server.config.OutgoingQueue),
 		inflight:   make(map[string]struct{}),
+	}
+	if server.config.MaxInFlight > 0 {
+		observer.slots = make(chan struct{}, server.config.MaxInFlight)
 	}
 
 	var writer sync.WaitGroup
@@ -203,15 +184,14 @@ func (server *Server) handle(ctx context.Context, connection net.Conn) {
 	observer.readRequests()
 	cancel()
 	_ = connection.Close()
-	_ = server.engine.CancelOwner(connectionOwner)
+	if transientEngine, ok := server.engine.(interface{ CancelTransientOwner(string) error }); ok {
+		_ = transientEngine.CancelTransientOwner(connectionOwner)
+	} else {
+		_ = server.engine.CancelOwner(connectionOwner)
+	}
 	writer.Wait()
 }
 
-// enqueue attempts to add a response to the outbound
-// queue without blocking.
-//
-// If the queue is full, it cancels the context and
-// closes the connection to prevent a backlog of responses.
 func (peer *peer) enqueue(response outbound) bool {
 	select {
 	case <-peer.ctx.Done():
@@ -231,11 +211,6 @@ func (peer *peer) enqueue(response outbound) bool {
 	}
 }
 
-// writeResponses sequentially sends the pending messages,
-// applying the configured write timeout.
-//
-// It releases the request identifiers only after successfully
-// sending its final response.
 func (peer *peer) writeResponses() {
 	for {
 		select {
@@ -264,37 +239,133 @@ func (peer *peer) writeResponses() {
 
 			if response.finishedRequestID != "" {
 				delete(peer.inflight, response.finishedRequestID)
+				if err := peer.setReadDeadlineLocked(); err != nil {
+					peer.mutex.Unlock()
+					peer.cancel()
+					_ = peer.connection.Close()
+					return
+				}
+				peer.releaseReadSlot()
 				peer.mutex.Unlock()
 			}
 		}
 	}
 }
 
-// readRequests processes successive requests from
-// the same connection, validating the protocol and
-// preventing duplicate concurrent identifiers.
-//
-// It immediately acknowledges receipt and delegates
-// the sending of the final results to separate goroutines.
-func (peer *peer) readRequests() {
-	reader := bufio.NewReader(peer.connection)
-	for {
-		var readDeadline time.Time
-		if peer.server.config.ReadTimeout > 0 {
-			readDeadline = time.Now().Add(peer.server.config.ReadTimeout)
-		}
+func (peer *peer) acquireReadSlot(reader *bufio.Reader) (byte, bool, bool) {
+	if peer.slots == nil {
+		return 0, false, true
+	}
 
-		if err := peer.connection.SetReadDeadline(readDeadline); err != nil {
+	if len(peer.slots) < cap(peer.slots) {
+		return 0, false, peer.waitForReadSlot()
+	}
+
+	probe := make(chan probeResult, 1)
+	go func() {
+		if reader.Buffered() > 0 {
+			value, err := reader.ReadByte()
+			probe <- probeResult{value: value, read: err == nil, err: err}
 			return
 		}
 
-		line, err := readLine(reader, peer.server.config.MaxMessageBytes)
+		var one [1]byte
+		count, err := peer.connection.Read(one[:])
+		probe <- probeResult{value: one[0], read: count == 1, err: err}
+	}()
+
+	var outcome probeResult
+	select {
+	case <-peer.ctx.Done():
+		_ = peer.connection.Close()
+		<-probe
+		return 0, false, false
+	case outcome = <-probe:
+		if outcome.err != nil {
+			return 0, false, false
+		}
+		if !peer.waitForReadSlot() {
+			return 0, false, false
+		}
+	case peer.slots <- struct{}{}:
+		_ = peer.connection.SetReadDeadline(time.Now())
+		outcome = <-probe
+		if outcome.err != nil {
+			if networkError, ok := outcome.err.(net.Error); !ok || !networkError.Timeout() {
+				peer.releaseReadSlot()
+				return 0, false, false
+			}
+		}
+	}
+
+	return outcome.value, outcome.read, true
+}
+
+func (peer *peer) waitForReadSlot() bool {
+	select {
+	case <-peer.ctx.Done():
+		return false
+	case peer.slots <- struct{}{}:
+		return true
+	}
+}
+
+func (peer *peer) releaseReadSlot() {
+	if peer.slots != nil {
+		<-peer.slots
+	}
+}
+
+func (peer *peer) setReadDeadlineLocked() error {
+	var timeout time.Duration
+	if peer.server.config.ReadTimeout > 0 {
+		timeout = peer.server.config.ReadTimeout
+	}
+	if len(peer.inflight) == 0 && peer.server.config.IdleTimeout > 0 &&
+		(timeout == 0 || peer.server.config.IdleTimeout < timeout) {
+		timeout = peer.server.config.IdleTimeout
+	}
+	if timeout == 0 {
+		return peer.connection.SetReadDeadline(time.Time{})
+	}
+	return peer.connection.SetReadDeadline(time.Now().Add(timeout))
+}
+
+func (peer *peer) readRequests() {
+	reader := bufio.NewReader(peer.connection)
+	for {
+		prefix, hasPrefix, acquired := peer.acquireReadSlot(reader)
+		if !acquired {
+			return
+		}
+
+		peer.mutex.Lock()
+		deadlineError := peer.setReadDeadlineLocked()
+		peer.mutex.Unlock()
+		if deadlineError != nil {
+			peer.releaseReadSlot()
+			return
+		}
+
+		var line []byte
+		var err error
+		if hasPrefix {
+			var rest []byte
+			rest, err = readLine(reader, peer.server.config.MaxMessageBytes-1)
+			if err == nil {
+				line = append([]byte{prefix}, rest...)
+			}
+		} else {
+			line, err = readLine(reader, peer.server.config.MaxMessageBytes)
+		}
 		if err != nil {
+			peer.releaseReadSlot()
 			return
 		}
 
 		request, err := stream.Decode(line)
 		if err != nil || request.Type != stream.TypeSubmit {
+			peer.releaseReadSlot()
 			if !peer.enqueue(outbound{message: protocolError("", "invalid_request", "expected a valid submit message")}) {
 				return
 			}
@@ -302,6 +373,7 @@ func (peer *peer) readRequests() {
 		}
 
 		if !peer.reserveRequestID(request.RequestID) {
+			peer.releaseReadSlot()
 			if !peer.enqueue(outbound{message: protocolError("", "duplicate_request", "request_id already in flight")}) {
 				return
 			}
@@ -341,10 +413,6 @@ func (peer *peer) readRequests() {
 	}
 }
 
-// reserveRequestID registers a request ID if it is not already
-// active.
-//
-// Protects the shared register using the connection's mutex.
 func (peer *peer) reserveRequestID(requestID string) bool {
 	peer.mutex.Lock()
 	defer peer.mutex.Unlock()
@@ -354,14 +422,14 @@ func (peer *peer) reserveRequestID(requestID string) bool {
 	}
 
 	peer.inflight[requestID] = struct{}{}
+	if err := peer.setReadDeadlineLocked(); err != nil {
+		peer.cancel()
+		_ = peer.connection.Close()
+		return false
+	}
 	return true
 }
 
-// forwardResult waits for the result of a supported operation
-// and adds it to the response queue.
-//
-// It stops waiting if the connection is canceled and reports
-// a protocol error if the channel is closed without a result.
 func (peer *peer) forwardResult(requestID string, operationID string, results <-chan continuous.Result) {
 	select {
 	case <-peer.ctx.Done():
@@ -397,8 +465,6 @@ func (peer *peer) forwardResult(requestID string, operationID string, results <-
 	}
 }
 
-// protocolError constructs an error message from the stream protocol
-// associated with a request's identifier.
 func protocolError(requestID string, code string, message string) stream.Message {
 	return stream.Message{
 		Type:      stream.TypeError,
@@ -410,11 +476,6 @@ func protocolError(requestID string, code string, message string) stream.Message
 	}
 }
 
-// readLine reads a message delimited by a line break,
-// allowing fragments larger than the internal buffer.
-//
-// It rejects messages that exceed the maximum size,
-// including the delimiter.
 func readLine(reader *bufio.Reader, maxBytes int) ([]byte, error) {
 	var message []byte
 	for {

@@ -7,8 +7,6 @@ import (
 	"time"
 )
 
-// This report groups the performance and capacity utilization metrics
-// for a set of operations.
 type Report struct {
 	Total              int
 	Completed          int
@@ -20,10 +18,6 @@ type Report struct {
 	AverageUtilization float64
 }
 
-// Sampler collects capacity samples to calculate the observed
-// maximum and the time-weighted average utilization.
-//
-// It does not include synchronization for concurrent accesses.
 type Sampler struct {
 	peakUsed     uint64
 	weightedUsed float64
@@ -31,11 +25,6 @@ type Sampler struct {
 	lastUsed     uint64
 }
 
-// Observe records the current consumption and weights the previous
-// consumption by the time elapsed since the last observation.
-//
-// Negative intervals are ignored. The first observation
-// assumes a previous consumption of zero.
 func (sampler *Sampler) Observe(used uint64, elapsed time.Duration) {
 	if elapsed < 0 {
 		return
@@ -51,13 +40,10 @@ func (sampler *Sampler) Observe(used uint64, elapsed time.Duration) {
 	}
 }
 
-// PeakUsed returns the maximum observed capacity.
 func (sampler *Sampler) PeakUsed() uint64 {
 	return sampler.peakUsed
 }
 
-// AverageUtilization returns the average utilization as a percentage
-// of the allocated capacity, without capping the result at 100%.
 func (sampler *Sampler) AverageUtilization(capacity uint64) float64 {
 	if capacity == 0 || sampler.elapsed == 0 {
 		return 0
@@ -66,8 +52,6 @@ func (sampler *Sampler) AverageUtilization(capacity uint64) float64 {
 	return 100 * sampler.weightedUsed / (float64(capacity) * sampler.elapsed.Seconds())
 }
 
-// Summarize aggregates the execution results, taking into account rejections
-// regardless of the final status of the operations.
 func Summarize(results []execution.Result, duration time.Duration) Report {
 	report := Report{
 		Total:    len(results),

@@ -11,12 +11,6 @@ var (
 	ErrMaxBypasses = errors.New("max bypasses must be greater than zero")
 )
 
-// StarvationGuard limits the number of times the first pending
-// operation can be preempted to reduce the risk of starvation.
-// It is safe under concurrent access.
-//
-// It does not guarantee a maximum wait time: the protected operation
-// still depends on sufficient capacity becoming available.
 type StarvationGuard struct {
 	mutex       sync.Mutex
 	selector    Selector
@@ -25,9 +19,6 @@ type StarvationGuard struct {
 	bypasses    uint64
 }
 
-// NewStarvationGuard creates a protected selector with a bypass limit.
-//
-// Requires a non-null selector and a maxBypasses value greater than zero.
 func NewStarvationGuard(selector Selector, maxBypasses uint64) (*StarvationGuard, error) {
 	if selector == nil {
 		return nil, ErrSelector
@@ -43,11 +34,6 @@ func NewStarvationGuard(selector Selector, maxBypasses uint64) (*StarvationGuard
 	}, nil
 }
 
-// Next prioritizes the first operation when sufficient capacity is available.
-// Otherwise, it defers the selection until the advance limit is reached.
-//
-// The counter is reset when the first operation changes; it may be executed,
-// or the queue becomes empty. It returns -1 if a selection cannot be made.
 func (starvation *StarvationGuard) Next(pending []domain.Operation, available uint64) int {
 	starvation.mutex.Lock()
 	defer starvation.mutex.Unlock()

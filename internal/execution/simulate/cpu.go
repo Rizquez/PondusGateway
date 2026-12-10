@@ -10,17 +10,10 @@ import (
 
 var ErrInvalidIterations = errors.New("iterations must be greater than zero")
 
-// CPUExecutor simulates a CPU-intensive load
-// by performing sequential SHA-256 hash calculations.
 type CPUExecutor struct {
 	Iterations uint64
 }
 
-// Execute performs the configured number of iterations without using
-// the operation data.
-//
-// Cancellation is cooperative: it checks the context every 256 iterations
-// and upon completion, so the interruption may not be immediate.
 func (executor CPUExecutor) Execute(ctx context.Context, _ domain.Operation) error {
 	if executor.Iterations == 0 {
 		return ErrInvalidIterations

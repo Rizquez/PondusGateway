@@ -19,11 +19,10 @@ import (
 	"time"
 )
 
-// serverConfig groups together the parameters for server execution,
-// scheduling, TCP transport and shutdown.
 type serverConfig struct {
 	address       string
 	limits        domain.Limits
+	ownerLimits   continuous.OwnerLimits
 	scheduler     string
 	maxBypasses   uint64
 	duration      time.Duration
@@ -31,7 +30,6 @@ type serverConfig struct {
 	shutdownLimit time.Duration
 }
 
-// main starts the TCP stream server.
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -42,8 +40,6 @@ func main() {
 	}
 }
 
-// run processes the command-line arguments and starts
-// the server with the validated configuration.
 func run(ctx context.Context, args []string, output io.Writer) error {
 	config, err := parseConfig(args)
 	if err != nil {
@@ -52,8 +48,6 @@ func run(ctx context.Context, args []string, output io.Writer) error {
 	return serve(ctx, config, output)
 }
 
-// parseConfig parses and validates the command-line arguments,
-// building the complete server configuration.
 func parseConfig(args []string) (serverConfig, error) {
 	flags := flag.NewFlagSet("pondus-stream-server", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
@@ -68,6 +62,12 @@ func parseConfig(args []string) (serverConfig, error) {
 		"max-connections",
 		32,
 		"maximum concurrent TCP connections",
+	)
+
+	maxInFlight := flags.Int(
+		"max-inflight",
+		64,
+		"maximum in-flight requests per TCP connection (0 disables)",
 	)
 
 	maxMessageBytes := flags.Int(
@@ -88,6 +88,12 @@ func parseConfig(args []string) (serverConfig, error) {
 		"read deadline per line (0 disables)",
 	)
 
+	idleTimeout := flags.Duration(
+		"idle-timeout",
+		0,
+		"maximum idle time without in-flight requests (0 disables)",
+	)
+
 	writeTimeout := flags.Duration(
 		"write-timeout",
 		5*time.Second,
@@ -104,6 +110,18 @@ func parseConfig(args []string) (serverConfig, error) {
 		"capacity",
 		10,
 		"global capacity budget",
+	)
+
+	maxOwnerActive := flags.Int(
+		"max-owner-active",
+		0,
+		"maximum active operations per TCP owner (0 disables)",
+	)
+
+	maxOwnerPending := flags.Int(
+		"max-owner-pending",
+		0,
+		"maximum pending operations per TCP owner (0 disables)",
 	)
 
 	queue := flags.Int(
@@ -151,15 +169,21 @@ func parseConfig(args []string) (serverConfig, error) {
 			MaxCapacity:   *capacity,
 			MaxQueueSize:  *queue,
 		},
+		ownerLimits: continuous.OwnerLimits{
+			MaxActive:  *maxOwnerActive,
+			MaxPending: *maxOwnerPending,
+		},
 		scheduler:     *scheduling,
 		maxBypasses:   *maxBypasses,
 		duration:      *duration,
 		shutdownLimit: *shutdownTimeout,
 		transport: tcpstream.Config{
 			MaxConnections:  *maxConnections,
+			MaxInFlight:     *maxInFlight,
 			MaxMessageBytes: *maxMessageBytes,
 			OutgoingQueue:   *outgoingQueue,
 			ReadTimeout:     *readTimeout,
+			IdleTimeout:     *idleTimeout,
 			WriteTimeout:    *writeTimeout,
 		},
 	}
@@ -171,8 +195,6 @@ func parseConfig(args []string) (serverConfig, error) {
 	return config, nil
 }
 
-// validate checks the server parameters and compatibility
-// between the limits, the transport and the planning strategy.
 func (config serverConfig) validate() error {
 	if config.address == "" || config.duration <= 0 || config.shutdownLimit <= 0 {
 		return errors.New("address, duration and shutdown-timeout must be valid and positive")
@@ -180,6 +202,10 @@ func (config serverConfig) validate() error {
 
 	if err := config.limits.Validate(); err != nil {
 		return fmt.Errorf("limits: %w", err)
+	}
+
+	if err := config.ownerLimits.Validate(); err != nil {
+		return fmt.Errorf("owner limits: %w", err)
 	}
 
 	if err := config.transport.Validate(); err != nil {
@@ -190,8 +216,6 @@ func (config serverConfig) validate() error {
 	return err
 }
 
-// The selector builds the configured planning strategy,
-// checking the lead time constraints.
 func (config serverConfig) selector() (scheduler.Selector, error) {
 	switch config.scheduler {
 	case "fifo":
@@ -211,11 +235,6 @@ func (config serverConfig) selector() (scheduler.Selector, error) {
 	}
 }
 
-// The serve function initializes the controller, coordinator and TCP stream server,
-// sharing execution resources among all connections.
-//
-// After the TCP service ends, it requests that the coordinator close within a timeout
-// period and combines the errors from both components.
 func serve(ctx context.Context, config serverConfig, output io.Writer) error {
 	selector, err := config.selector()
 	if err != nil {
@@ -227,7 +246,11 @@ func serve(ctx context.Context, config serverConfig, output io.Writer) error {
 		return err
 	}
 
-	coordinator, err := continuous.New(controller, simulate.SleepExecutor{Duration: config.duration})
+	coordinator, err := continuous.NewWithOwnerLimits(
+		controller,
+		simulate.SleepExecutor{Duration: config.duration},
+		config.ownerLimits,
+	)
 	if err != nil {
 		return err
 	}
