@@ -19,8 +19,6 @@ var (
 	ErrOwnerClosed = errors.New("owner no longer accepts operations")
 )
 
-// Result represents the final outcome of an operation,
-// including its owner, admission decision and status.
 type Result struct {
 	OperationID string
 	OwnerID     string
@@ -29,11 +27,6 @@ type Result struct {
 	Err         error
 }
 
-// The Coordinator manages the admission and ongoing execution
-// of operations from different owners through a single controller.
-//
-// It centralizes state changes and allows operations from one owner
-// to be canceled without interrupting those of the others.
 type Coordinator struct {
 	controller    *admission.Controller
 	executor      execution.Executor
@@ -48,38 +41,28 @@ type Coordinator struct {
 	closeErr      error
 }
 
-// submission refers to an application for admission and the channel
-// used to communicate the response.
 type submission struct {
 	ownerID   string
 	operation domain.Operation
 	reply     chan submissionResponse
 }
 
-// ownerCancellation requests the closure of an owner and allows errors
-// related to its cancellation to be reported.
 type ownerCancellation struct {
 	ownerID string
 	reply   chan error
 }
 
-// submissionResponse communicates the admission decision and provides
-// a result channel for accepted operations.
 type submissionResponse struct {
 	decision admission.Decision
 	result   <-chan Result
 	err      error
 }
 
-// completion reports the result of an asynchronous execution
-// to the coordination loop.
 type completion struct {
 	id  string
 	err error
 }
 
-// operationEntry keeps track of a supported operation, including its owner,
-// result and cancellation function.
 type operationEntry struct {
 	operation domain.Operation
 	ownerID   string
@@ -89,10 +72,6 @@ type operationEntry struct {
 	started   bool
 }
 
-// internalState maintains the internal state of the coordination loop.
-//
-// Its records are managed by a single goroutine, including owners
-// that no longer support operations.
 type internalState struct {
 	coordinator  *Coordinator
 	owner        *admission.Session
@@ -103,7 +82,6 @@ type internalState struct {
 	err          error
 }
 
-// New creates a coordinator with the specified controller and executor.
 func New(controller *admission.Controller, executor execution.Executor) (*Coordinator, error) {
 	if controller == nil || executor == nil {
 		return nil, ErrRequired
@@ -120,7 +98,6 @@ func New(controller *admission.Controller, executor execution.Executor) (*Coordi
 	}, nil
 }
 
-// Start takes exclusive ownership of the controller and begins continuous request processing.
 func (coordinator *Coordinator) Start() error {
 	coordinator.mutex.Lock()
 	defer coordinator.mutex.Unlock()
@@ -138,12 +115,6 @@ func (coordinator *Coordinator) Start() error {
 	return nil
 }
 
-// Submit requests the admission of a transaction associated with an owner.
-//
-// Returns the admission decision and, if accepted, a channel that will receive
-// exactly one final result before it is closed.
-//
-// Rejects transactions from owners that have already been closed.
 func (coordinator *Coordinator) Submit(ownerID string, operation domain.Operation) (admission.Decision, <-chan Result, error) {
 	if ownerID == "" {
 		return admission.Rejected, nil, ErrOwnerID
@@ -169,10 +140,6 @@ func (coordinator *Coordinator) Submit(ownerID string, operation domain.Operatio
 	return outcome.decision, outcome.result, outcome.err
 }
 
-// CancelOwner prevents the owner from performing new operations and cancels
-// its pending operations, requesting that active operations be canceled.
-//
-// It does not affect other owners and allows repeated calls.
 func (coordinator *Coordinator) CancelOwner(ownerID string) error {
 	if ownerID == "" {
 		return ErrOwnerID
@@ -197,11 +164,6 @@ func (coordinator *Coordinator) CancelOwner(ownerID string) error {
 	return <-reply
 }
 
-// Close requests that the coordinator be closed and waits for the process to complete.
-//
-// Cancels pending operations and requests that active operations be canceled.
-//
-// The context limits the wait, but does not interrupt the closure process that has already begun.
 func (coordinator *Coordinator) Close(ctx context.Context) error {
 	coordinator.mutex.Lock()
 	started := coordinator.started
@@ -219,11 +181,6 @@ func (coordinator *Coordinator) Close(ctx context.Context) error {
 	}
 }
 
-// run processes requests, cancellations and terminations sequentially,
-// maintaining exclusive ownership of the controller.
-//
-// Before terminating, it waits for registered operations to complete and
-// releases the controller session.
 func (coodinator *Coordinator) run(owner *admission.Session) {
 	state := &internalState{
 		coordinator:  coodinator,
@@ -256,8 +213,6 @@ func (coodinator *Coordinator) run(owner *admission.Session) {
 	}
 }
 
-// publish returns the final result of an operation, closes its channel
-// and deletes its tracking record.
 func (state *internalState) publish(entry *operationEntry, status domain.State, err error) {
 	entry.result <- Result{
 		OperationID: entry.operation.ID,
@@ -270,10 +225,6 @@ func (state *internalState) publish(entry *operationEntry, status domain.State, 
 	delete(state.entries, entry.operation.ID)
 }
 
-// launch initiates the asynchronous execution of a supported operation.
-//
-// It registers its cancellation function and reports completio to the coordinator,
-// converting any recovered panics into errors.
 func (state *internalState) launch(entry *operationEntry) {
 	entry.started = true
 	ctx, cancel := context.WithCancel(context.Background())
@@ -290,8 +241,6 @@ func (state *internalState) launch(entry *operationEntry) {
 	}(entry.operation)
 }
 
-// observeStop checks whether the coordinator has been requested to shut down
-// and triggers its cancellation before continuing to process operations.
 func (state *internalState) observeStop() {
 	select {
 	case <-state.coordinator.stop:
@@ -300,10 +249,6 @@ func (state *internalState) observeStop() {
 	}
 }
 
-// abort initiates the termination of processing once, cancels pending
-// operations and requests the cancellation of active ones.
-//
-// It accumulates the errors that occur during the cancellation.
 func (state *internalState) abort(reason error) {
 	if state.closing {
 		return
@@ -327,11 +272,6 @@ func (state *internalState) abort(reason error) {
 	}
 }
 
-// cancelOwner closes an owner to new admissions and cancels its pending
-// transactions, requesting that active ones be canceled.
-//
-// It preserves the transactions of other owners and reports cancellation
-// errors without closing the coordinator.
 func (state *internalState) cancelOwner(request ownerCancellation) {
 	select {
 	case <-state.coordinator.stop:
@@ -373,11 +313,6 @@ func (state *internalState) cancelOwner(request ownerCancellation) {
 	request.reply <- cancelErr
 }
 
-// submit processes an admission request and logs the operations that have
-// been accepted for tracking.
-//
-// It immediately marks accepted requests as Started and rejects requests
-// during closure or from closed owners.
 func (state *internalState) submit(request submission) {
 	select {
 	case <-state.coordinator.stop:
@@ -419,13 +354,6 @@ func (state *internalState) submit(request submission) {
 	}
 }
 
-// complete processes the completion of an operation and releases its lock.
-//
-// It promotes new operations as long as the coordinator remains active.
-//
-// During shutdown, it releases the promoted operations without executing them.
-//
-// In the event of coordination errors, it initiates a general rollback.
 func (state *internalState) complete(done completion) {
 	entry := state.entries[done.id]
 	if entry == nil {

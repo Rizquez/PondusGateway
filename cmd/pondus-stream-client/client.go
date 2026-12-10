@@ -14,8 +14,6 @@ import (
 
 const maxRequestFileBytes = 4 << 20
 
-// requestProgress tracks the status of a request, from the time
-// it is accepted until a final response is received.
 type requestProgress struct {
 	operationID string
 	decision    string
@@ -23,10 +21,6 @@ type requestProgress struct {
 	finished    bool
 }
 
-// loadRequests loads and validates a batch of JSON Lines requests.
-//
-// It requires submit messages with unique identifiers and checks
-// the file size and message size limits.
 func loadRequests(filePath string, maxMessageBytes int) ([]stream.Message, error) {
 	file, err := os.Open(filePath)
 	if err != nil {
@@ -87,11 +81,6 @@ func loadRequests(filePath string, maxMessageBytes int) ([]stream.Message, error
 	return requests, nil
 }
 
-// exchange sends a batch of requests over a persistent TCP connection
-// and processes their responses until all requests are completed.
-//
-// It limits the number of concurrent requests using a send window and
-// respects context cancellation.
 func exchange(ctx context.Context, config clientConfig, requests []stream.Message, output io.Writer) error {
 	connection, err := (&net.Dialer{}).DialContext(ctx, "tcp", config.address)
 	if err != nil {
@@ -156,10 +145,6 @@ func exchange(ctx context.Context, config clientConfig, requests []stream.Messag
 	return nil
 }
 
-// sendRequests transmits requests while adhering to the transmission window.
-//
-// It waits for available capacity before each transmission and reports its
-// completion or the first error encountered.
 func sendRequests(ctx context.Context, connection net.Conn, requests []stream.Message, slots chan<- struct{}, done chan<- error) {
 	for _, request := range requests {
 		select {
@@ -178,10 +163,6 @@ func sendRequests(ctx context.Context, connection net.Conn, requests []stream.Me
 	done <- nil
 }
 
-// processResponse validates and logs the progress of a request.
-//
-// Checks that identifiers match and verifies the sequence
-// of input and output, preventing duplicate terminal responses.
 func processResponse(response stream.Message, progress map[string]*requestProgress, output io.Writer) (bool, error) {
 	request, exists := progress[response.RequestID]
 	if !exists {
@@ -258,11 +239,6 @@ func processResponse(response stream.Message, progress map[string]*requestProgre
 	}
 }
 
-// readLine reads a message delimited by a line break,
-// allowing fragments larger than the internal buffer.
-//
-// It rejects responses that exceed the maximum size,
-// including the delimiter.
 func readLine(reader *bufio.Reader, maxBytes int) ([]byte, error) {
 	var message []byte
 	for {

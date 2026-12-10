@@ -22,8 +22,6 @@ const (
 
 var ErrInvalidMessage = errors.New("invalid stream message")
 
-// Operation represents an operation in the JSON
-// format of the stream protocol.
 type Operation struct {
 	ID       string `json:"id"`
 	ClientID string `json:"client_id"`
@@ -31,16 +29,11 @@ type Operation struct {
 	Cost     uint64 `json:"cost"`
 }
 
-// Failure describes a protocol error using
-// an identifiable code and a message.
 type Failure struct {
 	Code    string `json:"code"`
 	Message string `json:"message"`
 }
 
-// Message represents a message from the stream protocol.
-//
-// Its allowed and required fields depend on the message type.
 type Message struct {
 	Type        string     `json:"type"`
 	RequestID   string     `json:"request_id,omitempty"`
@@ -51,8 +44,6 @@ type Message struct {
 	Error       *Failure   `json:"error,omitempty"`
 }
 
-// Domain converts the protocol operation to its domain
-// representation without performing any validations.
 func (operation Operation) Domain() domain.Operation {
 	return domain.Operation{
 		ID: operation.ID, ClientID: operation.ClientID,
@@ -60,11 +51,6 @@ func (operation Operation) Domain() domain.Operation {
 	}
 }
 
-// Validate checks the structure and consistency of the fields
-// based on the message type.
-//
-// Requires valid admission decisions and terminal states for
-// the execution results.
 func (message Message) Validate() error {
 	invalid := func(reason string) error {
 		return fmt.Errorf("%w: %s", ErrInvalidMessage, reason)
@@ -140,15 +126,10 @@ func (message Message) Validate() error {
 	return nil
 }
 
-// valid checks that the error contains a non-empty code and message.
 func (failure Failure) valid() bool {
 	return strings.TrimSpace(failure.Code) != "" && strings.TrimSpace(failure.Message) != ""
 }
 
-// Encode validates and writes a JSON message using
-// the stream protocol.
-//
-// It does not write the message if validation fails.
 func Encode(output io.Writer, message Message) error {
 	if err := message.Validate(); err != nil {
 		return err
@@ -156,10 +137,6 @@ func Encode(output io.Writer, message Message) error {
 	return json.NewEncoder(output).Encode(message)
 }
 
-// Decode decodes and validates a single JSON message
-// from the stream protocol.
-//
-// Rejects unknown fields and additional JSON documents.
 func Decode(data []byte) (Message, error) {
 	var message Message
 	decoder := json.NewDecoder(bytes.NewReader(data))

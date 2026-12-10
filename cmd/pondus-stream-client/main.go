@@ -10,8 +10,6 @@ import (
 	"time"
 )
 
-// clientConfig groups together the connection parameters, communication limits,
-// and the window for concurrent requests for the TCP stream client.
 type clientConfig struct {
 	address         string
 	filePath        string
@@ -20,7 +18,6 @@ type clientConfig struct {
 	maxMessageBytes int
 }
 
-// main starts the TCP stream client.
 func main() {
 	if err := run(context.Background(), os.Args[1:], os.Stdout); err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
@@ -28,10 +25,6 @@ func main() {
 	}
 }
 
-// run loads the requests and handles their exchange with the TCP server.
-//
-// It applies a global timeout, while also respecting the cancellation
-// of the provided context.
 func run(parentContext context.Context, args []string, output io.Writer) error {
 	config, err := parseConfig(args)
 	if err != nil {
@@ -49,8 +42,6 @@ func run(parentContext context.Context, args []string, output io.Writer) error {
 	return exchange(clientContext, config, requests, output)
 }
 
-// parseConfig parses and validates command-line arguments,
-// including the connection, the request file and client limits.
 func parseConfig(args []string) (clientConfig, error) {
 	flags := flag.NewFlagSet("pondus-stream-client", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
