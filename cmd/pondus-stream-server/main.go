@@ -22,6 +22,7 @@ import (
 type serverConfig struct {
 	address       string
 	limits        domain.Limits
+	ownerLimits   continuous.OwnerLimits
 	scheduler     string
 	maxBypasses   uint64
 	duration      time.Duration
@@ -87,6 +88,12 @@ func parseConfig(args []string) (serverConfig, error) {
 		"read deadline per line (0 disables)",
 	)
 
+	idleTimeout := flags.Duration(
+		"idle-timeout",
+		0,
+		"maximum idle time without in-flight requests (0 disables)",
+	)
+
 	writeTimeout := flags.Duration(
 		"write-timeout",
 		5*time.Second,
@@ -103,6 +110,18 @@ func parseConfig(args []string) (serverConfig, error) {
 		"capacity",
 		10,
 		"global capacity budget",
+	)
+
+	maxOwnerActive := flags.Int(
+		"max-owner-active",
+		0,
+		"maximum active operations per TCP owner (0 disables)",
+	)
+
+	maxOwnerPending := flags.Int(
+		"max-owner-pending",
+		0,
+		"maximum pending operations per TCP owner (0 disables)",
 	)
 
 	queue := flags.Int(
@@ -150,6 +169,10 @@ func parseConfig(args []string) (serverConfig, error) {
 			MaxCapacity:   *capacity,
 			MaxQueueSize:  *queue,
 		},
+		ownerLimits: continuous.OwnerLimits{
+			MaxActive:  *maxOwnerActive,
+			MaxPending: *maxOwnerPending,
+		},
 		scheduler:     *scheduling,
 		maxBypasses:   *maxBypasses,
 		duration:      *duration,
@@ -160,6 +183,7 @@ func parseConfig(args []string) (serverConfig, error) {
 			MaxMessageBytes: *maxMessageBytes,
 			OutgoingQueue:   *outgoingQueue,
 			ReadTimeout:     *readTimeout,
+			IdleTimeout:     *idleTimeout,
 			WriteTimeout:    *writeTimeout,
 		},
 	}
@@ -178,6 +202,10 @@ func (config serverConfig) validate() error {
 
 	if err := config.limits.Validate(); err != nil {
 		return fmt.Errorf("limits: %w", err)
+	}
+
+	if err := config.ownerLimits.Validate(); err != nil {
+		return fmt.Errorf("owner limits: %w", err)
 	}
 
 	if err := config.transport.Validate(); err != nil {
@@ -218,7 +246,11 @@ func serve(ctx context.Context, config serverConfig, output io.Writer) error {
 		return err
 	}
 
-	coordinator, err := continuous.New(controller, simulate.SleepExecutor{Duration: config.duration})
+	coordinator, err := continuous.NewWithOwnerLimits(
+		controller,
+		simulate.SleepExecutor{Duration: config.duration},
+		config.ownerLimits,
+	)
 	if err != nil {
 		return err
 	}

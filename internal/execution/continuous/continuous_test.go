@@ -1536,6 +1536,7 @@ func (executor *cancellationControlledExecutor) Execute(executionContext context
 	release := executor.release[operation.ID]
 
 	if executor.ignoreCancellation[operation.ID] {
+		<-executionContext.Done()
 		<-release
 		return executionContext.Err()
 	}
