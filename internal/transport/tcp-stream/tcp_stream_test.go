@@ -930,3 +930,328 @@ func TestServerUsesTransientCancellationForDisconnectedConnection(t *testing.T) 
 		t.Fatalf("two TCP servers assigned the same owner ID: %q", engine.transientOwners[0])
 	}
 }
+
+type inflightLimitTestEngine struct {
+	mutex     sync.Mutex
+	results   map[string]chan continuous.Result
+	submitted chan string
+}
+
+func newInflightLimitTestEngine() *inflightLimitTestEngine {
+	return &inflightLimitTestEngine{
+		results:   make(map[string]chan continuous.Result),
+		submitted: make(chan string, 8),
+	}
+}
+
+func (engine *inflightLimitTestEngine) Submit(ownerID string, operation domain.Operation) (admission.Decision, <-chan continuous.Result, error) {
+	resultChannel := make(chan continuous.Result, 1)
+
+	engine.mutex.Lock()
+	engine.results[operation.ID] = resultChannel
+	engine.mutex.Unlock()
+
+	engine.submitted <- operation.ID
+	return admission.Started, resultChannel, nil
+}
+
+func (engine *inflightLimitTestEngine) CancelOwner(string) error {
+	return nil
+}
+
+func (engine *inflightLimitTestEngine) finish(operationID string) {
+	engine.mutex.Lock()
+	resultChannel := engine.results[operationID]
+	engine.mutex.Unlock()
+
+	resultChannel <- continuous.Result{
+		OperationID: operationID,
+		Decision:    admission.Started,
+		State:       domain.StateCompleted,
+	}
+	close(resultChannel)
+}
+
+func startInflightLimitTestPeer(t *testing.T, maxInFlight int) (net.Conn, *bufio.Reader, *inflightLimitTestEngine) {
+	t.Helper()
+
+	engine := newInflightLimitTestEngine()
+	server, err := New(Config{
+		MaxConnections:  1,
+		MaxInFlight:     maxInFlight,
+		MaxMessageBytes: 4096,
+		OutgoingQueue:   4,
+		WriteTimeout:    time.Second,
+	}, engine)
+	if err != nil {
+		t.Fatalf("New() error = %v, want nil", err)
+	}
+
+	serverConnection, clientConnection := net.Pipe()
+	peerContext, cancelPeer := context.WithCancel(context.Background())
+	peerDone := make(chan struct{})
+
+	go func() {
+		defer close(peerDone)
+		server.handle(peerContext, serverConnection)
+	}()
+
+	t.Cleanup(func() {
+		cancelPeer()
+		_ = clientConnection.Close()
+		_ = serverConnection.Close()
+
+		select {
+		case <-peerDone:
+		case <-time.After(2 * time.Second):
+			t.Error("peer handler did not finish after connection closure")
+		}
+	})
+
+	return clientConnection, bufio.NewReader(clientConnection), engine
+}
+
+func sendInflightLimitTestOperation(connection net.Conn, requestID string, operationID string) error {
+	return stream.Encode(connection, stream.Message{
+		Type:      stream.TypeSubmit,
+		RequestID: requestID,
+		Operation: &stream.Operation{
+			ID: operationID, ClientID: "test-client", Type: "sleep", Cost: 1,
+		},
+	})
+}
+
+func readInflightLimitTestResponse(t *testing.T, connection net.Conn, reader *bufio.Reader) stream.Message {
+	t.Helper()
+
+	if err := connection.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatalf("SetReadDeadline() error = %v, want nil", err)
+	}
+
+	messageData, err := reader.ReadBytes('\n')
+	if err != nil {
+		t.Fatalf("ReadBytes() error = %v, want response", err)
+	}
+
+	response, err := stream.Decode(messageData)
+	if err != nil {
+		t.Fatalf("Decode(%q) error = %v, want nil", messageData, err)
+	}
+	return response
+}
+
+func TestServerMaxInFlightAppliesBackpressureUntilTerminalResponse(t *testing.T) {
+	connection, reader, engine := startInflightLimitTestPeer(t, 1)
+
+	if err := sendInflightLimitTestOperation(connection, "first-request", "first-operation"); err != nil {
+		t.Fatalf("first request error = %v, want nil", err)
+	}
+
+	firstAdmission := readInflightLimitTestResponse(t, connection, reader)
+	if firstAdmission.Type != stream.TypeAdmission || firstAdmission.RequestID != "first-request" {
+		t.Fatalf("first response = %+v, want admission for first-request", firstAdmission)
+	}
+
+	select {
+	case operationID := <-engine.submitted:
+		if operationID != "first-operation" {
+			t.Fatalf("first submitted operation = %q, want first-operation", operationID)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("first operation was not submitted")
+	}
+
+	secondSendDone := make(chan error, 1)
+	go func() {
+		secondSendDone <- sendInflightLimitTestOperation(connection, "second-request", "second-operation")
+	}()
+
+	select {
+	case err := <-secondSendDone:
+		t.Fatalf("second request finished sending before slot release: %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	engine.finish("first-operation")
+
+	firstResult := readInflightLimitTestResponse(t, connection, reader)
+	if firstResult.Type != stream.TypeResult || firstResult.RequestID != "first-request" {
+		t.Fatalf("first result = %+v, want terminal result for first-request", firstResult)
+	}
+
+	select {
+	case err := <-secondSendDone:
+		if err != nil {
+			t.Fatalf("second request error = %v, want nil", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("second request was not read after terminal response")
+	}
+
+	secondAdmission := readInflightLimitTestResponse(t, connection, reader)
+	if secondAdmission.Type != stream.TypeAdmission || secondAdmission.RequestID != "second-request" {
+		t.Fatalf("second response = %+v, want admission for second-request", secondAdmission)
+	}
+
+	select {
+	case operationID := <-engine.submitted:
+		if operationID != "second-operation" {
+			t.Fatalf("second submitted operation = %q, want second-operation", operationID)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("second operation was not submitted")
+	}
+
+	engine.finish("second-operation")
+	secondResult := readInflightLimitTestResponse(t, connection, reader)
+	if secondResult.Type != stream.TypeResult || secondResult.RequestID != "second-request" {
+		t.Fatalf("second result = %+v, want terminal result for second-request", secondResult)
+	}
+}
+
+func TestServerMaxInFlightReleasesSlotAfterInvalidMessage(t *testing.T) {
+	connection, reader, engine := startInflightLimitTestPeer(t, 1)
+
+	if _, err := connection.Write([]byte("{invalid-json}\n")); err != nil {
+		t.Fatalf("writing invalid request error = %v, want nil", err)
+	}
+
+	invalidResponse := readInflightLimitTestResponse(t, connection, reader)
+	if invalidResponse.Type != stream.TypeError {
+		t.Fatalf("invalid response type = %q, want %q", invalidResponse.Type, stream.TypeError)
+	}
+
+	if err := sendInflightLimitTestOperation(connection, "valid-request", "valid-operation"); err != nil {
+		t.Fatalf("valid request error = %v, want nil", err)
+	}
+
+	admission := readInflightLimitTestResponse(t, connection, reader)
+	if admission.Type != stream.TypeAdmission || admission.RequestID != "valid-request" {
+		t.Fatalf("admission = %+v, want admission for valid-request", admission)
+	}
+
+	select {
+	case operationID := <-engine.submitted:
+		if operationID != "valid-operation" {
+			t.Fatalf("submitted operation = %q, want valid-operation", operationID)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("valid operation was not submitted after invalid request")
+	}
+
+	engine.finish("valid-operation")
+	terminal := readInflightLimitTestResponse(t, connection, reader)
+	if terminal.Type != stream.TypeResult || terminal.RequestID != "valid-request" {
+		t.Fatalf("terminal = %+v, want result for valid-request", terminal)
+	}
+}
+
+func TestServerMaxInFlightConfigValidation(t *testing.T) {
+	validConfig := Config{
+		MaxConnections:  1,
+		MaxMessageBytes: 1024,
+		OutgoingQueue:   1,
+		WriteTimeout:    time.Second,
+	}
+
+	if err := validConfig.Validate(); err != nil {
+		t.Fatalf("Validate() with MaxInFlight=0 error = %v, want nil", err)
+	}
+
+	validConfig.MaxInFlight = -1
+	if err := validConfig.Validate(); err != ErrInvalidConfig {
+		t.Fatalf("Validate() with MaxInFlight=-1 error = %v, want %v", err, ErrInvalidConfig)
+	}
+}
+
+func TestServerSlowReaderWithInFlightLimitReleasesConnection(t *testing.T) {
+	trackingEngine := &lifecycleTrackingEngine{}
+	server, newError := New(Config{
+		MaxConnections:  1,
+		MaxInFlight:     1,
+		MaxMessageBytes: 4096,
+		OutgoingQueue:   1,
+		WriteTimeout:    40 * time.Millisecond,
+	}, trackingEngine)
+	if newError != nil {
+		t.Fatalf("New() error = %v, want nil", newError)
+	}
+
+	serverConnection, clientConnection := net.Pipe()
+	defer clientConnection.Close()
+	handlerFinished := make(chan struct{})
+	go func() {
+		defer close(handlerFinished)
+		server.handle(context.Background(), serverConnection)
+	}()
+
+	if err := sendInflightLimitTestOperation(clientConnection, "slow-request", "slow-operation"); err != nil {
+		t.Fatalf("send operation error = %v, want nil", err)
+	}
+
+	select {
+	case <-handlerFinished:
+	case <-time.After(2 * time.Second):
+		_ = clientConnection.Close()
+		t.Fatal("connection handler did not finish after write timeout")
+	}
+
+	trackingEngine.mutex.Lock()
+	cancellations := append([]string(nil), trackingEngine.transientOwners...)
+	trackingEngine.mutex.Unlock()
+	if len(cancellations) != 1 || cancellations[0] == "" {
+		t.Fatalf("transient owner cancellations = %v, want exactly one nonempty ID", cancellations)
+	}
+}
+
+func TestServerOverflowedOutgoingQueueClosesSlowConnection(t *testing.T) {
+	trackingEngine := &lifecycleTrackingEngine{}
+	server, newError := New(Config{
+		MaxConnections:  1,
+		MaxInFlight:     0,
+		MaxMessageBytes: 1024,
+		OutgoingQueue:   1,
+		WriteTimeout:    2 * time.Second,
+	}, trackingEngine)
+	if newError != nil {
+		t.Fatalf("New() error = %v, want nil", newError)
+	}
+
+	serverConnection, clientConnection := net.Pipe()
+	defer clientConnection.Close()
+	handlerFinished := make(chan struct{})
+	go func() {
+		defer close(handlerFinished)
+		server.handle(context.Background(), serverConnection)
+	}()
+
+	writeFinished := make(chan struct{})
+	go func() {
+		defer close(writeFinished)
+		for range 20 {
+			if _, writeError := clientConnection.Write([]byte("{bad-json}\n")); writeError != nil {
+				return
+			}
+		}
+	}()
+
+	select {
+	case <-handlerFinished:
+	case <-time.After(time.Second):
+		_ = clientConnection.Close()
+		t.Fatal("queue saturation did not terminate slow connection")
+	}
+
+	select {
+	case <-writeFinished:
+	case <-time.After(time.Second):
+		t.Fatal("client writer remained blocked after saturation closed the connection")
+	}
+
+	trackingEngine.mutex.Lock()
+	cancellations := append([]string(nil), trackingEngine.transientOwners...)
+	trackingEngine.mutex.Unlock()
+	if len(cancellations) != 1 || cancellations[0] == "" {
+		t.Fatalf("transient cancellations = %v, want one nonempty owner ID", cancellations)
+	}
+}

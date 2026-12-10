@@ -32,6 +32,7 @@ type Engine interface {
 
 type Config struct {
 	MaxConnections  int
+	MaxInFlight     int
 	MaxMessageBytes int
 	OutgoingQueue   int
 	ReadTimeout     time.Duration
@@ -58,11 +59,12 @@ type peer struct {
 	messages   chan outbound
 	mutex      sync.Mutex
 	inflight   map[string]struct{}
+	slots      chan struct{}
 }
 
 func (config Config) Validate() error {
 	if config.MaxConnections <= 0 || config.MaxMessageBytes <= 0 || config.OutgoingQueue <= 0 ||
-		config.ReadTimeout < 0 || config.WriteTimeout <= 0 {
+		config.MaxInFlight < 0 || config.ReadTimeout < 0 || config.WriteTimeout <= 0 {
 		return ErrInvalidConfig
 	}
 	return nil
@@ -163,6 +165,9 @@ func (server *Server) handle(ctx context.Context, connection net.Conn) {
 		messages:   make(chan outbound, server.config.OutgoingQueue),
 		inflight:   make(map[string]struct{}),
 	}
+	if server.config.MaxInFlight > 0 {
+		observer.slots = make(chan struct{}, server.config.MaxInFlight)
+	}
 
 	var writer sync.WaitGroup
 	writer.Go(func() {
@@ -227,31 +232,57 @@ func (peer *peer) writeResponses() {
 
 			if response.finishedRequestID != "" {
 				delete(peer.inflight, response.finishedRequestID)
+				peer.releaseReadSlot()
 				peer.mutex.Unlock()
 			}
 		}
 	}
 }
 
+func (peer *peer) acquireReadSlot() bool {
+	if peer.slots == nil {
+		return true
+	}
+
+	select {
+	case <-peer.ctx.Done():
+		return false
+	case peer.slots <- struct{}{}:
+		return true
+	}
+}
+
+func (peer *peer) releaseReadSlot() {
+	if peer.slots != nil {
+		<-peer.slots
+	}
+}
+
 func (peer *peer) readRequests() {
 	reader := bufio.NewReader(peer.connection)
 	for {
+		if !peer.acquireReadSlot() {
+			return
+		}
 		var readDeadline time.Time
 		if peer.server.config.ReadTimeout > 0 {
 			readDeadline = time.Now().Add(peer.server.config.ReadTimeout)
 		}
 
 		if err := peer.connection.SetReadDeadline(readDeadline); err != nil {
+			peer.releaseReadSlot()
 			return
 		}
 
 		line, err := readLine(reader, peer.server.config.MaxMessageBytes)
 		if err != nil {
+			peer.releaseReadSlot()
 			return
 		}
 
 		request, err := stream.Decode(line)
 		if err != nil || request.Type != stream.TypeSubmit {
+			peer.releaseReadSlot()
 			if !peer.enqueue(outbound{message: protocolError("", "invalid_request", "expected a valid submit message")}) {
 				return
 			}
@@ -259,6 +290,7 @@ func (peer *peer) readRequests() {
 		}
 
 		if !peer.reserveRequestID(request.RequestID) {
+			peer.releaseReadSlot()
 			if !peer.enqueue(outbound{message: protocolError("", "duplicate_request", "request_id already in flight")}) {
 				return
 			}

@@ -63,6 +63,12 @@ func parseConfig(args []string) (serverConfig, error) {
 		"maximum concurrent TCP connections",
 	)
 
+	maxInFlight := flags.Int(
+		"max-inflight",
+		64,
+		"maximum in-flight requests per TCP connection (0 disables)",
+	)
+
 	maxMessageBytes := flags.Int(
 		"max-message-bytes",
 		65536,
@@ -150,6 +156,7 @@ func parseConfig(args []string) (serverConfig, error) {
 		shutdownLimit: *shutdownTimeout,
 		transport: tcpstream.Config{
 			MaxConnections:  *maxConnections,
+			MaxInFlight:     *maxInFlight,
 			MaxMessageBytes: *maxMessageBytes,
 			OutgoingQueue:   *outgoingQueue,
 			ReadTimeout:     *readTimeout,

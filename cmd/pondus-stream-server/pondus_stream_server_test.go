@@ -66,3 +66,21 @@ func TestServeClosesOnContextCancellation(t *testing.T) {
 		t.Fatalf("serve() output = %q; want listening announcement", output.String())
 	}
 }
+
+func TestParseConfigMaxInFlight(t *testing.T) {
+	config, err := parseConfig([]string{"-max-inflight=7"})
+	if err != nil {
+		t.Fatalf("parseConfig() error = %v, want nil", err)
+	}
+
+	if config.transport.MaxInFlight != 7 {
+		t.Fatalf("MaxInFlight = %d, want 7", config.transport.MaxInFlight)
+	}
+}
+
+func TestParseConfigRejectsNegativeMaxInFlight(t *testing.T) {
+	_, err := parseConfig([]string{"-max-inflight=-1"})
+	if err == nil {
+		t.Fatal("parseConfig() error = nil, want invalid transport configuration")
+	}
+}
