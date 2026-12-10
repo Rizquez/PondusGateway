@@ -813,3 +813,881 @@ func TestCoordinatorConcurrentCloseCallsPreserveSingleCleanup(t *testing.T) {
 
 	assertCoordinatorSnapshot(t, controller, 0, 0, 0)
 }
+
+type operationGateExecutor struct {
+	started            chan string
+	gates              map[string]chan struct{}
+	ignoreCancellation bool
+}
+
+func (executor *operationGateExecutor) Execute(ctx context.Context, operation domain.Operation) error {
+	executor.started <- operation.ID
+
+	if executor.ignoreCancellation {
+		<-executor.gates[operation.ID]
+		return ctx.Err()
+	}
+
+	select {
+	case <-executor.gates[operation.ID]:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func newCoordinatorWithPendingLimit(
+	t *testing.T,
+	controllerLimits domain.Limits,
+	executor execution.Executor,
+	maxPending int,
+) (*Coordinator, *admission.Controller) {
+	t.Helper()
+
+	controller, err := admission.New(controllerLimits)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	coordinator, err := NewWithOwnerLimits(
+		controller,
+		executor,
+		OwnerLimits{
+			MaxPending: maxPending,
+		},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := coordinator.Start(); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() {
+		closeContext, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+
+		if err := coordinator.Close(closeContext); err != nil {
+			t.Errorf("Coordinator.Close() = %v, want nil", err)
+		}
+	})
+
+	return coordinator, controller
+}
+
+func TestCoordinatorOwnerPendingLimitAndRecovery(t *testing.T) {
+	firstGate := make(chan struct{})
+	secondGate := make(chan struct{})
+	thirdGate := make(chan struct{})
+	otherOwnerGate := make(chan struct{})
+
+	executor := &operationGateExecutor{
+		started: make(chan string, 4),
+		gates: map[string]chan struct{}{
+			"active-first":   firstGate,
+			"pending-first":  secondGate,
+			"excess-pending": thirdGate,
+			"other-owner":    otherOwnerGate,
+		},
+	}
+
+	coordinator, controller := newCoordinatorWithPendingLimit(t, domain.Limits{
+		MaxConcurrent: 1,
+		MaxCapacity:   1,
+		MaxQueueSize:  4,
+	}, executor, 1)
+
+	activeOperation := testOperation("active-first", 1)
+	firstPendingOperation := testOperation("pending-first", 1)
+	excessOperation := testOperation("excess-pending", 1)
+	otherOwnerOperation := testOperation("other-owner", 1)
+	secondPendingOperation := excessOperation
+
+	activeDecision, activeResults, err := coordinator.Submit("owner-primary", activeOperation)
+	if err != nil || activeDecision != admission.Started {
+		t.Fatalf("Submit(active) = (%s, %v), want (started, nil)", activeDecision, err)
+	}
+	assertOperationStarted(t, executor.started, activeOperation.ID)
+
+	firstDecision, firstResults, err := coordinator.Submit("owner-primary", firstPendingOperation)
+	if err != nil || firstDecision != admission.Queued {
+		t.Fatalf("Submit(first pending) = (%s, %v), want (queued, nil)", firstDecision, err)
+	}
+
+	rejectedDecision, rejectedResults, err := coordinator.Submit("owner-primary", excessOperation)
+	if !errors.Is(err, ErrOwnerPendingLimit) || rejectedDecision != admission.Rejected || rejectedResults != nil {
+		t.Fatalf("Submit(excess) = (%s, %v, %v), want (rejected, nil, ErrOwnerPendingLimit)", rejectedDecision, rejectedResults, err)
+	}
+
+	otherDecision, otherResults, err := coordinator.Submit("owner-secondary", otherOwnerOperation)
+	if err != nil || otherDecision != admission.Queued {
+		t.Fatalf("Submit(other owner) = (%s, %v), want (queued, nil)", otherDecision, err)
+	}
+
+	assertCoordinatorSnapshot(t, controller, 1, 2, 1)
+
+	close(firstGate)
+	if result := awaitOperationResult(t, activeResults); result.State != domain.StateCompleted {
+		t.Fatalf("active result state = %s, want completed", result.State)
+	}
+	assertOperationStarted(t, executor.started, firstPendingOperation.ID)
+
+	// Promotion releases the pending quota and the previously rejected ID can be reused.
+	secondDecision, secondResults, err := coordinator.Submit("owner-primary", secondPendingOperation)
+	if err != nil || secondDecision != admission.Queued {
+		t.Fatalf("Submit(after promotion) = (%s, %v), want (queued, nil)", secondDecision, err)
+	}
+	assertCoordinatorSnapshot(t, controller, 1, 2, 1)
+
+	close(secondGate)
+	if result := awaitOperationResult(t, firstResults); result.State != domain.StateCompleted {
+		t.Fatalf("first pending result state = %s, want completed", result.State)
+	}
+	assertOperationStarted(t, executor.started, otherOwnerOperation.ID)
+
+	close(otherOwnerGate)
+	if result := awaitOperationResult(t, otherResults); result.State != domain.StateCompleted {
+		t.Fatalf("other owner result state = %s, want completed", result.State)
+	}
+	assertOperationStarted(t, executor.started, secondPendingOperation.ID)
+
+	close(thirdGate)
+	if result := awaitOperationResult(t, secondResults); result.State != domain.StateCompleted {
+		t.Fatalf("second pending result state = %s, want completed", result.State)
+	}
+	assertCoordinatorSnapshot(t, controller, 0, 0, 0)
+}
+
+func TestCoordinatorPendingQuotaReleasedByOwnerCancellation(t *testing.T) {
+	activeGate := make(chan struct{})
+	otherOwnerGate := make(chan struct{})
+
+	executor := &operationGateExecutor{
+		started:            make(chan string, 2),
+		ignoreCancellation: true,
+		gates: map[string]chan struct{}{
+			"active-owner-a":  activeGate,
+			"pending-owner-b": otherOwnerGate,
+		},
+	}
+
+	coordinator, controller := newCoordinatorWithPendingLimit(t, domain.Limits{
+		MaxConcurrent: 1,
+		MaxCapacity:   1,
+		MaxQueueSize:  3,
+	}, executor, 1)
+
+	activeOperation := testOperation("active-owner-a", 1)
+	cancelledOperation := testOperation("pending-owner-a", 1)
+	otherOwnerOperation := testOperation("pending-owner-b", 1)
+
+	_, activeResults, err := coordinator.Submit("owner-a", activeOperation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertOperationStarted(t, executor.started, activeOperation.ID)
+
+	_, cancelledResults, err := coordinator.Submit("owner-a", cancelledOperation)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, otherOwnerResults, err := coordinator.Submit("owner-b", otherOwnerOperation)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := coordinator.CancelOwner("owner-a"); err != nil {
+		t.Fatalf("CancelOwner(owner-a) = %v, want nil", err)
+	}
+
+	cancelledResult := awaitOperationResult(t, cancelledResults)
+	if cancelledResult.State != domain.StateCancelled {
+		t.Fatalf("cancelled operation state = %s, want cancelled", cancelledResult.State)
+	}
+
+	assertCoordinatorSnapshot(t, controller, 1, 1, 1)
+
+	close(activeGate)
+	activeResult := awaitOperationResult(t, activeResults)
+	if activeResult.State != domain.StateCancelled {
+		t.Fatalf("active operation state = %s, want cancelled", activeResult.State)
+	}
+
+	assertOperationStarted(t, executor.started, otherOwnerOperation.ID)
+	close(otherOwnerGate)
+	otherResult := awaitOperationResult(t, otherOwnerResults)
+	if otherResult.State != domain.StateCompleted {
+		t.Fatalf("other owner operation state = %s, want completed", otherResult.State)
+	}
+
+	assertCoordinatorSnapshot(t, controller, 0, 0, 0)
+}
+
+func TestCoordinatorOwnerLimitsValidationAndDefaultCompatibility(t *testing.T) {
+	controller, err := admission.New(domain.Limits{
+		MaxConcurrent: 1,
+		MaxCapacity:   1,
+		MaxQueueSize:  3,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	executor := newBlockingExecutor(4, false)
+	if _, err := NewWithOwnerLimits(controller, executor, OwnerLimits{MaxPending: -1}); !errors.Is(err, ErrInvalidOwnerLimits) {
+		t.Fatalf("NewWithOwnerLimits(negative limit) = %v, want ErrInvalidOwnerLimits", err)
+	}
+
+	coordinator, err := New(controller, executor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := coordinator.Start(); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() {
+		closeContext, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if err := coordinator.Close(closeContext); err != nil {
+			t.Errorf("Coordinator.Close() = %v, want nil", err)
+		}
+	})
+
+	activeOperation := testOperation("default-active", 1)
+	firstPendingOperation := testOperation("default-pending-one", 1)
+	secondPendingOperation := testOperation("default-pending-two", 1)
+
+	activeDecision, activeResults, err := coordinator.Submit("same-owner", activeOperation)
+	if err != nil || activeDecision != admission.Started {
+		t.Fatalf("Submit(active) = (%s, %v), want (started, nil)", activeDecision, err)
+	}
+	assertOperationStarted(t, executor.started, activeOperation.ID)
+
+	firstDecision, firstResults, err := coordinator.Submit("same-owner", firstPendingOperation)
+	if err != nil || firstDecision != admission.Queued {
+		t.Fatalf("Submit(first pending) = (%s, %v), want (queued, nil)", firstDecision, err)
+	}
+
+	secondDecision, secondResults, err := coordinator.Submit("same-owner", secondPendingOperation)
+	if err != nil || secondDecision != admission.Queued {
+		t.Fatalf("Submit(second pending) = (%s, %v), want (queued, nil)", secondDecision, err)
+	}
+
+	assertCoordinatorSnapshot(t, controller, 1, 2, 1)
+	close(executor.release)
+
+	for _, resultChannel := range []<-chan Result{activeResults, firstResults, secondResults} {
+		result := awaitOperationResult(t, resultChannel)
+		if result.State != domain.StateCompleted {
+			t.Fatalf("operation %q state = %s, want completed", result.OperationID, result.State)
+		}
+	}
+	assertCoordinatorSnapshot(t, controller, 0, 0, 0)
+}
+
+type gatedOwnerExecutor struct {
+	started chan string
+	mutex   sync.Mutex
+	release map[string]chan struct{}
+}
+
+func newGatedOwnerExecutor(operationIDs ...string) *gatedOwnerExecutor {
+	executor := &gatedOwnerExecutor{
+		started: make(chan string, len(operationIDs)),
+		release: make(map[string]chan struct{}, len(operationIDs)),
+	}
+
+	for _, operationID := range operationIDs {
+		executor.release[operationID] = make(chan struct{})
+	}
+
+	return executor
+}
+
+func (executor *gatedOwnerExecutor) Execute(ctx context.Context, operation domain.Operation) error {
+	executor.started <- operation.ID
+
+	executor.mutex.Lock()
+	release := executor.release[operation.ID]
+	executor.mutex.Unlock()
+
+	select {
+	case <-release:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (executor *gatedOwnerExecutor) releaseOperation(operationID string) {
+	executor.mutex.Lock()
+	defer executor.mutex.Unlock()
+
+	close(executor.release[operationID])
+}
+
+func newCoordinatorWithOwnerLimits(
+	t *testing.T,
+	limits domain.Limits,
+	ownerLimits OwnerLimits,
+	executor execution.Executor,
+) (*Coordinator, *admission.Controller) {
+	t.Helper()
+
+	controller, err := admission.New(limits)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	coordinator, err := NewWithOwnerLimits(controller, executor, ownerLimits)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := coordinator.Start(); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() {
+		closeContext, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+
+		if err := coordinator.Close(closeContext); err != nil {
+			t.Errorf("Coordinator.Close() = %v, want nil", err)
+		}
+	})
+
+	return coordinator, controller
+}
+
+func TestCoordinatorOwnerActiveLimitFiltersPromotions(t *testing.T) {
+	executor := newGatedOwnerExecutor(
+		"owner-a-running",
+		"owner-a-pending",
+		"owner-b-running",
+		"owner-b-pending",
+	)
+
+	coordinator, controller := newCoordinatorWithOwnerLimits(
+		t,
+		domain.Limits{
+			MaxConcurrent: 3,
+			MaxCapacity:   3,
+			MaxQueueSize:  4,
+		},
+		OwnerLimits{
+			MaxActive:  1,
+			MaxPending: 2,
+		},
+		executor,
+	)
+
+	type submittedOperation struct {
+		ownerID      string
+		operationID  string
+		wantDecision admission.Decision
+	}
+
+	operations := []submittedOperation{
+		{ownerID: "owner-a", operationID: "owner-a-running", wantDecision: admission.Started},
+		{ownerID: "owner-b", operationID: "owner-b-running", wantDecision: admission.Started},
+		{ownerID: "owner-a", operationID: "owner-a-pending", wantDecision: admission.Queued},
+		{ownerID: "owner-b", operationID: "owner-b-pending", wantDecision: admission.Queued},
+	}
+
+	resultChannels := make(map[string]<-chan Result, len(operations))
+
+	for _, submitted := range operations {
+		decision, resultChannel, err := coordinator.Submit(
+			submitted.ownerID,
+			testOperation(submitted.operationID, 1),
+		)
+
+		if err != nil || decision != submitted.wantDecision {
+			t.Fatalf(
+				"Submit(%q) = (%s, %v), want (%s, nil)",
+				submitted.operationID,
+				decision,
+				err,
+				submitted.wantDecision,
+			)
+		}
+
+		resultChannels[submitted.operationID] = resultChannel
+	}
+
+	startedOperations := make(map[string]bool, 2)
+
+	for range 2 {
+		select {
+		case operationID := <-executor.started:
+			startedOperations[operationID] = true
+		case <-time.After(time.Second):
+			t.Fatal("initial active operations did not start")
+		}
+	}
+
+	if !startedOperations["owner-a-running"] || !startedOperations["owner-b-running"] {
+		t.Fatalf(
+			"started operations = %v, want owner-a-running and owner-b-running",
+			startedOperations,
+		)
+	}
+
+	assertCoordinatorSnapshot(t, controller, 2, 2, 2)
+
+	executor.releaseOperation("owner-b-running")
+
+	if result := awaitOperationResult(t, resultChannels["owner-b-running"]); result.State != domain.StateCompleted {
+		t.Fatalf(
+			"owner-b-running state = %s, want %s",
+			result.State,
+			domain.StateCompleted,
+		)
+	}
+
+	assertOperationStarted(t, executor.started, "owner-b-pending")
+	assertCoordinatorSnapshot(t, controller, 2, 1, 2)
+
+	executor.releaseOperation("owner-b-pending")
+
+	if result := awaitOperationResult(t, resultChannels["owner-b-pending"]); result.State != domain.StateCompleted {
+		t.Fatalf(
+			"owner-b-pending state = %s, want %s",
+			result.State,
+			domain.StateCompleted,
+		)
+	}
+
+	assertCoordinatorSnapshot(t, controller, 1, 1, 1)
+
+	executor.releaseOperation("owner-a-running")
+
+	if result := awaitOperationResult(t, resultChannels["owner-a-running"]); result.State != domain.StateCompleted {
+		t.Fatalf(
+			"owner-a-running state = %s, want %s",
+			result.State,
+			domain.StateCompleted,
+		)
+	}
+
+	assertOperationStarted(t, executor.started, "owner-a-pending")
+	assertCoordinatorSnapshot(t, controller, 1, 0, 1)
+
+	executor.releaseOperation("owner-a-pending")
+
+	if result := awaitOperationResult(t, resultChannels["owner-a-pending"]); result.State != domain.StateCompleted {
+		t.Fatalf(
+			"owner-a-pending state = %s, want %s",
+			result.State,
+			domain.StateCompleted,
+		)
+	}
+
+	assertCoordinatorSnapshot(t, controller, 0, 0, 0)
+}
+
+func TestCoordinatorOwnerActiveLimitRejectsWhenGlobalQueueIsFull(t *testing.T) {
+	executor := newGatedOwnerExecutor("first-operation")
+
+	coordinator, controller := newCoordinatorWithOwnerLimits(
+		t,
+		domain.Limits{
+			MaxConcurrent: 2,
+			MaxCapacity:   2,
+			MaxQueueSize:  0,
+		},
+		OwnerLimits{MaxActive: 1},
+		executor,
+	)
+
+	firstDecision, firstResults, err := coordinator.Submit(
+		"owner-a",
+		testOperation("first-operation", 1),
+	)
+
+	if err != nil || firstDecision != admission.Started {
+		t.Fatalf(
+			"first admission = (%s, %v), want (started, nil)",
+			firstDecision,
+			err,
+		)
+	}
+
+	assertOperationStarted(t, executor.started, "first-operation")
+
+	secondDecision, secondResults, err := coordinator.Submit(
+		"owner-a",
+		testOperation("second-operation", 1),
+	)
+
+	if err != nil || secondDecision != admission.Rejected || secondResults != nil {
+		t.Fatalf(
+			"second admission = (%s, %v, %v), want (rejected, nil, nil)",
+			secondDecision,
+			secondResults,
+			err,
+		)
+	}
+
+	assertCoordinatorSnapshot(t, controller, 1, 0, 1)
+
+	executor.releaseOperation("first-operation")
+
+	if result := awaitOperationResult(t, firstResults); result.State != domain.StateCompleted {
+		t.Fatalf(
+			"first operation state = %s, want %s",
+			result.State,
+			domain.StateCompleted,
+		)
+	}
+
+	assertCoordinatorSnapshot(t, controller, 0, 0, 0)
+}
+
+func TestCoordinatorOwnerActiveLimitValidation(t *testing.T) {
+	controller, err := admission.New(domain.Limits{
+		MaxConcurrent: 1,
+		MaxCapacity:   1,
+		MaxQueueSize:  1,
+	})
+
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, err = NewWithOwnerLimits(
+		controller,
+		newGatedOwnerExecutor(),
+		OwnerLimits{MaxActive: -1},
+	)
+
+	if !errors.Is(err, ErrInvalidOwnerLimits) {
+		t.Fatalf(
+			"NewWithOwnerLimits(MaxActive=-1) error = %v, want %v",
+			err,
+			ErrInvalidOwnerLimits,
+		)
+	}
+}
+
+func TestCoordinatorOwnerActiveLimitAppliesWithinSamePromotionBatch(t *testing.T) {
+	executor := newGatedOwnerExecutor(
+		"a-running",
+		"a-promoted",
+		"a-deferred",
+		"b-running",
+		"b-promoted",
+	)
+
+	coordinator, controller := newCoordinatorWithOwnerLimits(
+		t,
+		domain.Limits{
+			MaxConcurrent: 4,
+			MaxCapacity:   5,
+			MaxQueueSize:  4,
+		},
+		OwnerLimits{
+			MaxActive:  2,
+			MaxPending: 3,
+		},
+		executor,
+	)
+
+	type admissionCase struct {
+		ownerID     string
+		operationID string
+		cost        uint64
+		decision    admission.Decision
+	}
+
+	admissions := []admissionCase{
+		{ownerID: "owner-a", operationID: "a-running", cost: 1, decision: admission.Started},
+		{ownerID: "owner-b", operationID: "b-running", cost: 4, decision: admission.Started},
+		{ownerID: "owner-a", operationID: "a-promoted", cost: 1, decision: admission.Queued},
+		{ownerID: "owner-a", operationID: "a-deferred", cost: 1, decision: admission.Queued},
+		{ownerID: "owner-b", operationID: "b-promoted", cost: 1, decision: admission.Queued},
+	}
+
+	results := make(map[string]<-chan Result, len(admissions))
+
+	for _, current := range admissions {
+		decision, resultChannel, err := coordinator.Submit(
+			current.ownerID,
+			testOperation(current.operationID, current.cost),
+		)
+
+		if err != nil || decision != current.decision {
+			t.Fatalf(
+				"Submit(%q) = (%s, %v), want (%s, nil)",
+				current.operationID,
+				decision,
+				err,
+				current.decision,
+			)
+		}
+
+		results[current.operationID] = resultChannel
+	}
+
+	initiallyStarted := make(map[string]bool)
+
+	for range 2 {
+		select {
+		case operationID := <-executor.started:
+			initiallyStarted[operationID] = true
+		case <-time.After(time.Second):
+			t.Fatal("initial operations were not launched")
+		}
+	}
+
+	if !initiallyStarted["a-running"] || !initiallyStarted["b-running"] {
+		t.Fatalf(
+			"started = %v, want a-running and b-running",
+			initiallyStarted,
+		)
+	}
+
+	assertCoordinatorSnapshot(t, controller, 2, 3, 5)
+
+	executor.releaseOperation("b-running")
+
+	if result := awaitOperationResult(t, results["b-running"]); result.State != domain.StateCompleted {
+		t.Fatalf("b-running state = %s, want completed", result.State)
+	}
+
+	promoted := make(map[string]bool)
+
+	for range 2 {
+		select {
+		case operationID := <-executor.started:
+			promoted[operationID] = true
+		case <-time.After(time.Second):
+			t.Fatal("expected two eligible promotions")
+		}
+	}
+
+	if !promoted["a-promoted"] || !promoted["b-promoted"] {
+		t.Fatalf(
+			"promoted = %v, want a-promoted and b-promoted",
+			promoted,
+		)
+	}
+
+	assertCoordinatorSnapshot(t, controller, 3, 1, 3)
+
+	executor.releaseOperation("a-running")
+
+	if result := awaitOperationResult(t, results["a-running"]); result.State != domain.StateCompleted {
+		t.Fatalf("a-running state = %s, want completed", result.State)
+	}
+
+	assertOperationStarted(t, executor.started, "a-deferred")
+	assertCoordinatorSnapshot(t, controller, 3, 0, 3)
+
+	for _, operationID := range []string{
+		"a-promoted",
+		"a-deferred",
+		"b-promoted",
+	} {
+		executor.releaseOperation(operationID)
+
+		if result := awaitOperationResult(t, results[operationID]); result.State != domain.StateCompleted {
+			t.Fatalf(
+				"%s state = %s, want completed",
+				operationID,
+				result.State,
+			)
+		}
+	}
+
+	assertCoordinatorSnapshot(t, controller, 0, 0, 0)
+}
+
+type cancellationControlledExecutor struct {
+	started            chan string
+	release            map[string]chan struct{}
+	ignoreCancellation map[string]bool
+}
+
+func newCancellationControlledExecutor(ignoredOperationIDs []string, operationIDs ...string) *cancellationControlledExecutor {
+	executor := &cancellationControlledExecutor{
+		started:            make(chan string, len(operationIDs)),
+		release:            make(map[string]chan struct{}, len(operationIDs)),
+		ignoreCancellation: make(map[string]bool, len(ignoredOperationIDs)),
+	}
+
+	for _, operationID := range operationIDs {
+		executor.release[operationID] = make(chan struct{})
+	}
+
+	for _, operationID := range ignoredOperationIDs {
+		executor.ignoreCancellation[operationID] = true
+	}
+
+	return executor
+}
+
+func (executor *cancellationControlledExecutor) Execute(executionContext context.Context, operation domain.Operation) error {
+	executor.started <- operation.ID
+	release := executor.release[operation.ID]
+
+	if executor.ignoreCancellation[operation.ID] {
+		<-release
+		return executionContext.Err()
+	}
+
+	select {
+	case <-release:
+		return nil
+	case <-executionContext.Done():
+		return executionContext.Err()
+	}
+}
+
+func (executor *cancellationControlledExecutor) releaseOperation(operationID string) {
+	close(executor.release[operationID])
+}
+
+func TestCoordinatorOwnerCancellationRecoversPendingQuotaButRetainsActiveReservation(t *testing.T) {
+	executor := newCancellationControlledExecutor(
+		[]string{"owner-a-active"},
+		"owner-a-active",
+		"owner-b-active",
+		"owner-b-queued",
+		"owner-a-pending",
+	)
+	coordinator, controller := newCoordinatorWithOwnerLimits(
+		t,
+		domain.Limits{
+			MaxConcurrent: 2,
+			MaxCapacity:   2,
+			MaxQueueSize:  3,
+		},
+		OwnerLimits{
+			MaxActive:  1,
+			MaxPending: 1,
+		},
+		executor,
+	)
+
+	type admissionCase struct {
+		ownerID      string
+		operationID  string
+		wantDecision admission.Decision
+	}
+
+	admissions := []admissionCase{
+		{ownerID: "owner-a", operationID: "owner-a-active", wantDecision: admission.Started},
+		{ownerID: "owner-b", operationID: "owner-b-active", wantDecision: admission.Started},
+		{ownerID: "owner-a", operationID: "owner-a-pending", wantDecision: admission.Queued},
+		{ownerID: "owner-b", operationID: "owner-b-queued", wantDecision: admission.Queued},
+	}
+
+	results := make(map[string]<-chan Result, len(admissions))
+	for _, requested := range admissions {
+		decision, resultChannel, err := coordinator.Submit(requested.ownerID, testOperation(requested.operationID, 1))
+		if err != nil || decision != requested.wantDecision {
+			t.Fatalf(
+				"Submit(%q) = (%s, %v), want (%s, nil)",
+				requested.operationID, decision, err, requested.wantDecision,
+			)
+		}
+		results[requested.operationID] = resultChannel
+	}
+
+	initiallyStarted := make(map[string]bool, 2)
+	for range 2 {
+		select {
+		case operationID := <-executor.started:
+			initiallyStarted[operationID] = true
+		case <-time.After(time.Second):
+			t.Fatal("initial active operations did not start")
+		}
+	}
+	if !initiallyStarted["owner-a-active"] || !initiallyStarted["owner-b-active"] {
+		t.Fatalf("started operations = %v, want owner-a-active and owner-b-active", initiallyStarted)
+	}
+	assertCoordinatorSnapshot(t, controller, 2, 2, 2)
+
+	if err := coordinator.CancelOwner("owner-a"); err != nil {
+		t.Fatalf("CancelOwner(owner-a) = %v, want nil", err)
+	}
+
+	cancelled := awaitOperationResult(t, results["owner-a-pending"])
+	if cancelled.State != domain.StateCancelled || !errors.Is(cancelled.Err, context.Canceled) {
+		t.Fatalf("owner-a-pending result = (%s, %v), want (cancelled, context.Canceled)", cancelled.State, cancelled.Err)
+	}
+	assertCoordinatorSnapshot(t, controller, 2, 1, 2)
+
+	decision, resultChannel, err := coordinator.Submit("owner-a", testOperation("owner-a-new", 1))
+	if decision != admission.Rejected || !errors.Is(err, ErrOwnerClosed) || resultChannel != nil {
+		t.Fatalf("Submit(closed owner) = (%s, %v, %v), want (rejected, nil, ErrOwnerClosed)", decision, resultChannel, err)
+	}
+
+	executor.releaseOperation("owner-b-active")
+	if result := awaitOperationResult(t, results["owner-b-active"]); result.State != domain.StateCompleted {
+		t.Fatalf("owner-b-active state = %s, want completed", result.State)
+	}
+	assertOperationStarted(t, executor.started, "owner-b-queued")
+	assertCoordinatorSnapshot(t, controller, 2, 0, 2)
+
+	executor.releaseOperation("owner-b-queued")
+	if result := awaitOperationResult(t, results["owner-b-queued"]); result.State != domain.StateCompleted {
+		t.Fatalf("owner-b-queued state = %s, want completed", result.State)
+	}
+	assertCoordinatorSnapshot(t, controller, 1, 0, 1)
+
+	executor.releaseOperation("owner-a-active")
+	activeResult := awaitOperationResult(t, results["owner-a-active"])
+	if activeResult.State != domain.StateCancelled || !errors.Is(activeResult.Err, context.Canceled) {
+		t.Fatalf("owner-a-active result = (%s, %v), want (cancelled, context.Canceled)", activeResult.State, activeResult.Err)
+	}
+	assertCoordinatorSnapshot(t, controller, 0, 0, 0)
+}
+
+func TestCoordinatorCloseWithOwnerQuotasRetainsResourcesUntilExecutorReturns(t *testing.T) {
+	executor := newCancellationControlledExecutor(
+		[]string{"active-before-close"},
+		"active-before-close", "pending-before-close",
+	)
+	coordinator, controller := newCoordinatorWithOwnerLimits(
+		t,
+		domain.Limits{MaxConcurrent: 1, MaxCapacity: 1, MaxQueueSize: 2},
+		OwnerLimits{MaxActive: 1, MaxPending: 1},
+		executor,
+	)
+
+	activeDecision, activeResults, err := coordinator.Submit("owner-a", testOperation("active-before-close", 1))
+	if err != nil || activeDecision != admission.Started {
+		t.Fatalf("Submit(active) = (%s, %v), want (started, nil)", activeDecision, err)
+	}
+	assertOperationStarted(t, executor.started, "active-before-close")
+
+	pendingDecision, pendingResults, err := coordinator.Submit("owner-a", testOperation("pending-before-close", 1))
+	if err != nil || pendingDecision != admission.Queued {
+		t.Fatalf("Submit(pending) = (%s, %v), want (queued, nil)", pendingDecision, err)
+	}
+
+	closeContext, cancel := context.WithCancel(context.Background())
+	cancel()
+	if closeErr := coordinator.Close(closeContext); !errors.Is(closeErr, context.Canceled) {
+		t.Fatalf("Close(cancelled context) = %v, want context.Canceled", closeErr)
+	}
+
+	pendingResult := awaitOperationResult(t, pendingResults)
+	if pendingResult.State != domain.StateCancelled || !errors.Is(pendingResult.Err, context.Canceled) {
+		t.Fatalf("pending result = (%s, %v), want (cancelled, context.Canceled)", pendingResult.State, pendingResult.Err)
+	}
+	assertCoordinatorSnapshot(t, controller, 1, 0, 1)
+
+	executor.releaseOperation("active-before-close")
+	activeResult := awaitOperationResult(t, activeResults)
+	if activeResult.State != domain.StateCancelled || !errors.Is(activeResult.Err, context.Canceled) {
+		t.Fatalf("active result = (%s, %v), want (cancelled, context.Canceled)", activeResult.State, activeResult.Err)
+	}
+	assertCoordinatorSnapshot(t, controller, 0, 0, 0)
+}

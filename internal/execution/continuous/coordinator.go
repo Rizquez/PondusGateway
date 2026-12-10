@@ -11,13 +11,20 @@ import (
 )
 
 var (
-	ErrRequired    = errors.New("controller and executor are required")
-	ErrStarted     = errors.New("coordinator has already started")
-	ErrNotStarted  = errors.New("coordinator has not started")
-	ErrClosed      = errors.New("coordinator is closing")
-	ErrOwnerID     = errors.New("owner ID cannot be empty")
-	ErrOwnerClosed = errors.New("owner no longer accepts operations")
+	ErrRequired           = errors.New("controller and executor are required")
+	ErrStarted            = errors.New("coordinator has already started")
+	ErrNotStarted         = errors.New("coordinator has not started")
+	ErrClosed             = errors.New("coordinator is closing")
+	ErrOwnerID            = errors.New("owner ID cannot be empty")
+	ErrOwnerClosed        = errors.New("owner no longer accepts operations")
+	ErrOwnerPendingLimit  = errors.New("owner pending operation limit reached")
+	ErrInvalidOwnerLimits = errors.New("owner limits cannot be negative")
 )
+
+type OwnerLimits struct {
+	MaxActive  int
+	MaxPending int
+}
 
 type Result struct {
 	OperationID string
@@ -30,6 +37,7 @@ type Result struct {
 type Coordinator struct {
 	controller    *admission.Controller
 	executor      execution.Executor
+	ownerLimits   OwnerLimits
 	mutex         sync.Mutex
 	started       bool
 	requests      chan submission
@@ -82,7 +90,22 @@ type internalState struct {
 	err          error
 }
 
+func (limits OwnerLimits) Validate() error {
+	if limits.MaxPending < 0 || limits.MaxActive < 0 {
+		return ErrInvalidOwnerLimits
+	}
+	return nil
+}
+
 func New(controller *admission.Controller, executor execution.Executor) (*Coordinator, error) {
+	return NewWithOwnerLimits(controller, executor, OwnerLimits{})
+}
+
+func NewWithOwnerLimits(controller *admission.Controller, executor execution.Executor, limits OwnerLimits) (*Coordinator, error) {
+	if err := limits.Validate(); err != nil {
+		return nil, err
+	}
+
 	if controller == nil || executor == nil {
 		return nil, ErrRequired
 	}
@@ -90,6 +113,7 @@ func New(controller *admission.Controller, executor execution.Executor) (*Coordi
 	return &Coordinator{
 		controller:    controller,
 		executor:      executor,
+		ownerLimits:   limits,
 		requests:      make(chan submission),
 		cancellations: make(chan ownerCancellation),
 		completed:     make(chan completion),
@@ -313,6 +337,46 @@ func (state *internalState) cancelOwner(request ownerCancellation) {
 	request.reply <- cancelErr
 }
 
+func (state *internalState) pendingCount(ownerID string) int {
+	count := 0
+	for _, entry := range state.entries {
+		if entry.ownerID == ownerID && !entry.started {
+			count++
+		}
+	}
+	return count
+}
+
+func (state *internalState) activeCount(ownerID string) int {
+	count := 0
+	for _, entry := range state.entries {
+		if entry.ownerID == ownerID && entry.started {
+			count++
+		}
+	}
+	return count
+}
+
+func (state *internalState) mayPromote(operation domain.Operation, active []domain.Operation) bool {
+	limit := state.coordinator.ownerLimits.MaxActive
+	if limit == 0 {
+		return true
+	}
+
+	entry := state.entries[operation.ID]
+	if entry == nil {
+		return false
+	}
+
+	count := 0
+	for _, running := range active {
+		if current := state.entries[running.ID]; current != nil && current.ownerID == entry.ownerID {
+			count++
+		}
+	}
+	return count < limit
+}
+
 func (state *internalState) submit(request submission) {
 	select {
 	case <-state.coordinator.stop:
@@ -330,9 +394,32 @@ func (state *internalState) submit(request submission) {
 		return
 	}
 
-	decision, err := state.owner.Submit(request.operation)
+	var decision admission.Decision
+	var err error
+	if limit := state.coordinator.ownerLimits.MaxActive; limit > 0 && state.activeCount(request.ownerID) >= limit {
+		decision, err = state.owner.SubmitPending(request.operation)
+	} else {
+		decision, err = state.owner.Submit(request.operation)
+	}
+
 	if err != nil || decision == admission.Rejected {
 		request.reply <- submissionResponse{decision: decision, err: err}
+		return
+	}
+
+	// The Controller is authoritative for whether this operation is queued
+	// Roll back an excess pending admission before publishing it to the caller
+	if decision == admission.Queued &&
+		state.pendingCount(request.ownerID) >= state.coordinator.ownerLimits.MaxPending &&
+		state.coordinator.ownerLimits.MaxPending > 0 {
+		_, cancelErr := state.owner.CancelPendingByID(request.operation.ID)
+		if cancelErr != nil {
+			state.err = errors.Join(state.err, cancelErr)
+			state.abort(cancelErr)
+			request.reply <- submissionResponse{decision: admission.Rejected, err: cancelErr}
+			return
+		}
+		request.reply <- submissionResponse{decision: admission.Rejected, err: ErrOwnerPendingLimit}
 		return
 	}
 
@@ -371,7 +458,11 @@ func (state *internalState) complete(done completion) {
 	if state.closing {
 		err = state.owner.FinishWithoutPromotion(done.id)
 	} else {
-		promoted, err = state.owner.Finish(done.id)
+		if state.coordinator.ownerLimits.MaxActive > 0 {
+			promoted, err = state.owner.FinishEligible(done.id, state.mayPromote)
+		} else {
+			promoted, err = state.owner.Finish(done.id)
+		}
 	}
 
 	status := domain.StateCompleted

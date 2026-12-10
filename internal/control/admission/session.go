@@ -26,6 +26,38 @@ func (session *Session) Submit(operation domain.Operation) (Decision, error) {
 	return controller.submitLocked(operation)
 }
 
+func (session *Session) SubmitPending(operation domain.Operation) (Decision, error) {
+	if session == nil || session.controller == nil {
+		return Rejected, ErrSessionClosed
+	}
+
+	controller := session.controller
+	controller.mutex.Lock()
+	defer controller.mutex.Unlock()
+
+	if !session.validLocked() {
+		return Rejected, ErrSessionClosed
+	}
+
+	return controller.submitWithModeLocked(operation, false)
+}
+
+func (session *Session) FinishEligible(id string, eligible PromotionFilter) ([]domain.Operation, error) {
+	if session == nil || session.controller == nil {
+		return nil, ErrSessionClosed
+	}
+
+	controller := session.controller
+	controller.mutex.Lock()
+	defer controller.mutex.Unlock()
+
+	if !session.validLocked() {
+		return nil, ErrSessionClosed
+	}
+
+	return controller.finishEligibleLocked(id, true, eligible)
+}
+
 func (session *Session) Finish(id string) ([]domain.Operation, error) {
 	return session.finish(id, true)
 }

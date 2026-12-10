@@ -1,3 +1,5 @@
+.PHONY: test build run-flags run-basic run-multiple run-compare run-server run-client run-stream-server run-stream-client
+
 test:
 	go test ./... -count=20
 	go test -race ./... -count=5

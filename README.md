@@ -1,4 +1,4 @@
-# Pondus Gateway - v0.7.0
+# Pondus Gateway - v0.8.0
 
 Pondus Gateway is an experimental engine for the admission, scheduling and concurrent execution of operations.
 

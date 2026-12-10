@@ -3,6 +3,7 @@ name: Tests Check
 on:
   pull_request:
     branches:
+      - main
       - dev
 
 permissions:

@@ -37,6 +37,8 @@ type Controller struct {
 	owner    *Session
 }
 
+type PromotionFilter func(operation domain.Operation, active []domain.Operation) bool
+
 func New(limits domain.Limits) (*Controller, error) {
 	return NewWithSelector(limits, scheduler.FIFO{})
 }
@@ -130,6 +132,10 @@ func (controller *Controller) Acquire() (*Session, error) {
 }
 
 func (controller *Controller) submitLocked(operation domain.Operation) (Decision, error) {
+	return controller.submitWithModeLocked(operation, true)
+}
+
+func (controller *Controller) submitWithModeLocked(operation domain.Operation, mayStart bool) (Decision, error) {
 	if err := operation.Validate(); err != nil {
 		return Rejected, err
 	}
@@ -144,7 +150,7 @@ func (controller *Controller) submitLocked(operation domain.Operation) (Decision
 
 	_, available := controller.capacity.Snapshot()
 
-	if len(controller.pending) == 0 && len(controller.active) < controller.limits.MaxConcurrent && operation.Cost <= available {
+	if mayStart && len(controller.pending) == 0 && len(controller.active) < controller.limits.MaxConcurrent && operation.Cost <= available {
 
 		if err := controller.capacity.Reserve(operation.ID, operation.Cost); err != nil {
 			return Rejected, err
@@ -176,6 +182,14 @@ func (controller *Controller) finish(id string, promote bool) ([]domain.Operatio
 }
 
 func (controller *Controller) finishLocked(id string, promote bool) ([]domain.Operation, error) {
+	return controller.finishEligibleLocked(id, promote, nil)
+}
+
+func (controller *Controller) finishEligibleLocked(
+	id string,
+	promote bool,
+	eligible PromotionFilter,
+) ([]domain.Operation, error) {
 	if _, exists := controller.active[id]; !exists {
 		return nil, ErrNotActive
 	}
@@ -191,22 +205,48 @@ func (controller *Controller) finishLocked(id string, promote bool) ([]domain.Op
 		return nil, nil
 	}
 
-	return controller.promotePending()
+	return controller.promotePendingEligible(eligible)
 }
 
-func (controller *Controller) promotePending() ([]domain.Operation, error) {
+func (controller *Controller) promotePendingEligible(eligible PromotionFilter) ([]domain.Operation, error) {
 	var promoted []domain.Operation
 
 	for len(controller.pending) > 0 && len(controller.active) < controller.limits.MaxConcurrent {
 		_, available := controller.capacity.Snapshot()
-		index := controller.selector.Next(controller.pending, available)
+		candidates := controller.pending
+		var positions []int
+
+		if eligible != nil {
+			active := make([]domain.Operation, 0, len(controller.active))
+			for _, operation := range controller.active {
+				active = append(active, operation)
+			}
+
+			candidates = make([]domain.Operation, 0, len(controller.pending))
+			for index, operation := range controller.pending {
+				if eligible(operation, active) {
+					candidates = append(candidates, operation)
+					positions = append(positions, index)
+				}
+			}
+		}
+
+		if len(candidates) == 0 {
+			break
+		}
+
+		index := controller.selector.Next(candidates, available)
 
 		if index == -1 {
 			break
 		}
 
-		if index < 0 || index >= len(controller.pending) {
+		if index < 0 || index >= len(candidates) {
 			return promoted, fmt.Errorf("scheduler returned invalid index: %d", index)
+		}
+
+		if eligible != nil {
+			index = positions[index]
 		}
 
 		operation := controller.pending[index]
