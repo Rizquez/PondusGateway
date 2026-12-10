@@ -130,9 +130,9 @@ These metrics are calculated through periodic sampling. They may omit brief fluc
 | v0.4.0 | Execution | Execute operations concurrently and manage their lifecycles. |
 | v0.5.0 | MVP | Integrate the engine, simulate multi-client workloads, compare strategies, measure results and validate its behavior. |
 | v0.6.0 | TCP communication | Implement a TCP server and a test client to send workloads and receive results. |
-| v0.7.0 | Concurrent service | Receive and execute operations continuously from multiple TCP clients with a shared global capacity budget. 📍 |
+| v0.7.0 | Concurrent service | Receive and execute operations continuously from multiple TCP clients with a shared global capacity budget. |
 | v0.8.0 | Advanced overload control | Incorporate appropriate limits and admission policies for concurrent clients, saturation and disconnections. |
-| v0.9.0 | Cost estimation | Incorporate mechanisms to estimate the cost of operations and use those estimates in admission. |
+| v0.9.0 | Cost estimation | Incorporate mechanisms to estimate the cost of operations and use those estimates in admission. 📍 |
 | v0.10.0 | Advanced scheduling | Evaluate and improve fairness, starvation protection and capacity utilization under heterogeneous loads. |
 | v0.11.0 | Observability | Incorporate more accurate execution and capacity metrics, along with an interface for external querying. |
 | v0.12.0 | Performance and robustness | Conduct reproducible benchmarks, load testing, recovery testing and optimization of critical components. |
