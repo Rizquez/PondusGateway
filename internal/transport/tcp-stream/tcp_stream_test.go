@@ -1255,3 +1255,122 @@ func TestServerOverflowedOutgoingQueueClosesSlowConnection(t *testing.T) {
 		t.Fatalf("transient cancellations = %v, want one nonempty owner ID", cancellations)
 	}
 }
+
+func TestServerIdleTimeoutClosesConnectionWithoutRequests(t *testing.T) {
+	trackingEngine := &lifecycleTrackingEngine{}
+	server, err := New(Config{
+		MaxConnections:  1,
+		MaxMessageBytes: 4096,
+		OutgoingQueue:   4,
+		IdleTimeout:     50 * time.Millisecond,
+		WriteTimeout:    time.Second,
+	}, trackingEngine)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	serverConnection, clientConnection := net.Pipe()
+	defer clientConnection.Close()
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished)
+		server.handle(context.Background(), serverConnection)
+	}()
+
+	select {
+	case <-finished:
+	case <-time.After(2 * time.Second):
+		_ = clientConnection.Close()
+		t.Fatal("inactive connection was not closed")
+	}
+
+	trackingEngine.mutex.Lock()
+	cancellations := append([]string(nil), trackingEngine.transientOwners...)
+	trackingEngine.mutex.Unlock()
+	if len(cancellations) != 1 || cancellations[0] == "" {
+		t.Fatalf("transient owner cancellations = %v, want one", cancellations)
+	}
+}
+
+func TestServerIdleTimeoutDoesNotInterruptOutstandingResult(t *testing.T) {
+	executor := newControlledExecutor()
+	controller, err := admission.New(domain.Limits{
+		MaxConcurrent: 1, MaxCapacity: 1, MaxQueueSize: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	coordinator, err := continuous.New(controller, executor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := coordinator.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		closeContext, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if err := coordinator.Close(closeContext); err != nil {
+			t.Errorf("Close() = %v, want nil", err)
+		}
+	})
+
+	server, err := New(Config{
+		MaxConnections: 1, MaxInFlight: 1, MaxMessageBytes: 4096,
+		OutgoingQueue: 4, IdleTimeout: 60 * time.Millisecond, WriteTimeout: time.Second,
+	}, coordinator)
+	if err != nil {
+		t.Fatal(err)
+	}
+	serverConnection, clientConnection := net.Pipe()
+	defer clientConnection.Close()
+	handlerFinished := make(chan struct{})
+	go func() {
+		defer close(handlerFinished)
+		server.handle(context.Background(), serverConnection)
+	}()
+
+	if err := sendInflightLimitTestOperation(clientConnection, "pending-request", "pending-operation"); err != nil {
+		t.Fatal(err)
+	}
+	reader := bufio.NewReader(clientConnection)
+	admission := readInflightLimitTestResponse(t, clientConnection, reader)
+	if admission.Type != stream.TypeAdmission || admission.Decision != stream.DecisionStarted {
+		t.Fatalf("admission = %+v, want started", admission)
+	}
+	awaitExecutorStart(t, executor, "pending-operation")
+
+	time.Sleep(150 * time.Millisecond)
+	select {
+	case <-handlerFinished:
+		t.Fatal("connection closed while an operation was still pending")
+	default:
+	}
+
+	executor.finish("pending-operation")
+	result := readInflightLimitTestResponse(t, clientConnection, reader)
+	if result.Type != stream.TypeResult || result.State != string(domain.StateCompleted) {
+		t.Fatalf("result = %+v, want completed", result)
+	}
+
+	select {
+	case <-handlerFinished:
+	case <-time.After(2 * time.Second):
+		_ = clientConnection.Close()
+		t.Fatal("idle timeout did not restart after terminal response")
+	}
+}
+
+func TestServerIdleTimeoutRejectsNegativeConfiguration(t *testing.T) {
+	config := Config{
+		MaxConnections: 1, MaxMessageBytes: 4096, OutgoingQueue: 4,
+		IdleTimeout: -time.Second, WriteTimeout: time.Second,
+	}
+	if err := config.Validate(); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("Validate() = %v, want ErrInvalidConfig", err)
+	}
+	config.IdleTimeout = 0
+	if err := config.Validate(); err != nil {
+		t.Fatalf("Validate() with disabled idle timeout = %v, want nil", err)
+	}
+}

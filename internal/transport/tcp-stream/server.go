@@ -36,6 +36,7 @@ type Config struct {
 	MaxMessageBytes int
 	OutgoingQueue   int
 	ReadTimeout     time.Duration
+	IdleTimeout     time.Duration
 	WriteTimeout    time.Duration
 }
 
@@ -64,7 +65,7 @@ type peer struct {
 
 func (config Config) Validate() error {
 	if config.MaxConnections <= 0 || config.MaxMessageBytes <= 0 || config.OutgoingQueue <= 0 ||
-		config.MaxInFlight < 0 || config.ReadTimeout < 0 || config.WriteTimeout <= 0 {
+		config.MaxInFlight < 0 || config.ReadTimeout < 0 || config.IdleTimeout < 0 || config.WriteTimeout <= 0 {
 		return ErrInvalidConfig
 	}
 	return nil
@@ -232,6 +233,12 @@ func (peer *peer) writeResponses() {
 
 			if response.finishedRequestID != "" {
 				delete(peer.inflight, response.finishedRequestID)
+				if err := peer.setReadDeadlineLocked(); err != nil {
+					peer.mutex.Unlock()
+					peer.cancel()
+					_ = peer.connection.Close()
+					return
+				}
 				peer.releaseReadSlot()
 				peer.mutex.Unlock()
 			}
@@ -258,18 +265,31 @@ func (peer *peer) releaseReadSlot() {
 	}
 }
 
+func (peer *peer) setReadDeadlineLocked() error {
+	var timeout time.Duration
+	if peer.server.config.ReadTimeout > 0 {
+		timeout = peer.server.config.ReadTimeout
+	}
+	if len(peer.inflight) == 0 && peer.server.config.IdleTimeout > 0 &&
+		(timeout == 0 || peer.server.config.IdleTimeout < timeout) {
+		timeout = peer.server.config.IdleTimeout
+	}
+	if timeout == 0 {
+		return peer.connection.SetReadDeadline(time.Time{})
+	}
+	return peer.connection.SetReadDeadline(time.Now().Add(timeout))
+}
+
 func (peer *peer) readRequests() {
 	reader := bufio.NewReader(peer.connection)
 	for {
 		if !peer.acquireReadSlot() {
 			return
 		}
-		var readDeadline time.Time
-		if peer.server.config.ReadTimeout > 0 {
-			readDeadline = time.Now().Add(peer.server.config.ReadTimeout)
-		}
-
-		if err := peer.connection.SetReadDeadline(readDeadline); err != nil {
+		peer.mutex.Lock()
+		deadlineError := peer.setReadDeadlineLocked()
+		peer.mutex.Unlock()
+		if deadlineError != nil {
 			peer.releaseReadSlot()
 			return
 		}
@@ -339,6 +359,11 @@ func (peer *peer) reserveRequestID(requestID string) bool {
 	}
 
 	peer.inflight[requestID] = struct{}{}
+	if err := peer.setReadDeadlineLocked(); err != nil {
+		peer.cancel()
+		_ = peer.connection.Close()
+		return false
+	}
 	return true
 }
 
